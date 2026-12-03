@@ -723,7 +723,8 @@ double Fisher22OddsRatioQuantileMatch(int64_t obs_m11, int64_t obs_m12, int64_t 
       const double interp = (logit_target_p - logit_p2) / (logit_p1 - logit_p2);
       return odds2 * (1 - k2m24 * interp);
     }
-    const double logitp_deriv_lnodds = (logit_p2 - logit_p1) / k2m24;  // negative
+    // negative
+    const double logitp_deriv_lnodds = (logit_p2 - logit_p1) / k2m24;
     if (target_p < p2) {
       const double lnodds_incr = (logit_target_p - logit_p2) / logitp_deriv_lnodds;
       odds1 = odds2 * exp(lnodds_incr);
@@ -839,7 +840,8 @@ void Fisher23LnStartingRank(int32_t obs_m11, int32_t obs_m12, int32_t obs_m21, i
       *orig_base_epsl_ptr = one_plus_scaled_eps - 1;
     } else {
       // Jump to other tail.  Round down and clamp.
-      const double m22_minus_m11 = m22 - m11; // usually but not always nonpositive
+      // usually but not always nonpositive
+      const double m22_minus_m11 = m22 - m11;
       m22 = S_CAST(int32_t, modal_m22 - delta);
       const double min_m22 = MAXV(0, m22_minus_m11);
       if (m22 < min_m22) {
@@ -1008,7 +1010,8 @@ void Fisher23LnStartingRank(int32_t obs_m11, int32_t obs_m12, int32_t obs_m21, i
     *orig_base_epsr_ptr = one_plus_scaled_eps - 1;
   } else {
     // Jump to other tail.
-    const double m21_minus_m12 = m21 - m12; // usually but not always nonpositive
+    // usually but not always nonpositive
+    const double m21_minus_m12 = m21 - m12;
     const double mx1 = obs_m11 + obs_m21;
     const double modal_m21 = m2x - modal_m22;
     m21 = S_CAST(int32_t, modal_m21 + delta);

@@ -30,9 +30,9 @@
 // outward from the mode with ratio recurrences.  Under memory pressure,
 // pending merges are flushed early and second-to-last-stage nodes switch to a
 // list-free mode.
-// Decisions use double sums of log-factorials with a margin; every added weight
-// is computed from double-double exponents, and tables inside the margin are
-// resolved exactly (factorial-product hash confirmed by value, then
+// Decisions use double sums of log-factorials with a margin; every added
+// weight is computed from double-double exponents, and tables inside the
+// margin are resolved exactly (factorial-product hash confirmed by value, then
 // double-double comparison); what that can't resolve makes the call return
 // kFisherNetUnsupported.
 //
@@ -137,8 +137,10 @@ NET_TUNE double g_defer_avg = 16.;
 NET_TUNE uint32_t g_gskip = 1;
 NET_TUNE uint32_t g_interval = 1;
 #ifdef FISHER_DEBUG_OVERRIDES
-static size_t g_seg_t = 0;          // sort concatenated segments outright below this many entries per segment
-static int g_seg_w = 0;             // weight-balanced segment merge (measured neutral-to-slower)
+// sort concatenated segments outright below this many entries per segment
+static size_t g_seg_t = 0;
+// weight-balanced segment merge (measured neutral-to-slower)
+static int g_seg_w = 0;
 static uint32_t g_gcheck = 0;       // verify group-skip tails by brute force
 static const char* g_order_spec = nullptr;
 #endif
@@ -159,12 +161,11 @@ enum { kFisherNetMaxRows = 8 };
 static_assert(kFisherRxcMaxMinDim <= S_CAST(uint32_t, kFisherNetMaxRows), "kFisherRxcMaxMinDim exceeds kFisherNetMaxRows");
 #endif
 
-// Double-double values (plink2_highprec.h's dd_real): decisions use the high
-// parts; every weight added to the result is computed from double-double
-// exponents (ddr_exp_to_double()), so rounding of the large log-factorial
-// sums doesn't reach the p-value.  Sums use the non-renormalizing
-// ddr_sloppier_add()/ddr_sloppier_sub(); the kTieEpsDD margin accounts for
-// that.
+// Double-double values are plink2_highprec.h's unnormalized ddu_real:
+// decisions use the high parts; every weight added to the result is computed
+// from double-double exponents (ddu_exp_to_double()), so rounding of the large
+// log-factorial sums doesn't reach the p-value.  Skipping renormalization
+// makes the sums cheaper; the kTieEpsDD margin accounts for the extra error.
 
 // compensated sum
 typedef struct AccStruct {
@@ -400,9 +401,12 @@ typedef struct NetMapStruct {
 struct NetStruct {
   double* LF;   // lfact, high part (double-double with LFL)
   double* LFL;  // lfact, low part
-  uint64_t* FH; // additive hash of x! (prime-exponent based); equal products <=> equal hashes (w.h.p.)
+  // additive hash of x! (prime-exponent based); equal products <=> equal
+  // hashes (w.h.p.)
+  uint64_t* FH;
   size_t lf_ct;
-  double kTieEps;    // decision margin; set per call from the magnitude of the log-factorials
+  // decision margin; set per call from the magnitude of the log-factorials
+  double kTieEps;
   double kTieEpsDD;  // double-double resolution margin (see Core())
   FisherCheckFn check_fn;
   void* check_arg;
@@ -419,7 +423,8 @@ struct NetStruct {
   size_t mem_mothers, mem_runs, mem_nodes, mem_new, flush_at;
   uint64_t push_ctr;
 
-  Arena arena_cur, arena_nxt, arena_prev;   // lists of cur, nxt, and (deferred mode) prevm
+  // lists of cur, nxt, and (deferred mode) prevm
+  Arena arena_cur, arena_nxt, arena_prev;
   Arena* out_arena;                         // where MergeRuns() puts new lists
   RunPool pool;
   SlotVec tab;           // MergeRuns() hash table
@@ -462,8 +467,8 @@ static void* NetRegrow(Net* net, void* old, size_t used_bytes, size_t old_bytes,
   return q;
 }
 
-static inline dd_real DLF(const Net* net, long long x) {
-  return ddr_make(net->LF[x], net->LFL[x]);
+static inline ddu_real DLF(const Net* net, long long x) {
+  return ddu_make(net->LF[x], net->LFL[x]);
 }
 
 // ---- cancellation hook ----
@@ -952,11 +957,11 @@ static BoolErr U32VecAppend(Net* net, U32Vec* dst, const U32Vec* src) {
 // decreased cells.  pot (the R + m potentials left by the double-precision
 // Bellman-Ford, or null) and cup[q] = log(x[q] + 1) only narrow the search:
 // every edge's reduced cost cost(u, v) + pot[u] - pot[v] is above ~-1e-12, so
-// all edges of an improving cycle (at most 2R of them; the reduced costs sum to
-// the cycle's cost) have reduced cost below 1e-9.  If those edges form no
+// all edges of an improving cycle (at most 2R of them; the reduced costs sum
+// to the cycle's cost) have reduced cost below 1e-9.  If those edges form no
 // directed cycle, x is optimal; otherwise Bellman-Ford runs on them with exact
-// path costs (lists of factors, compared with CmpProducts()).  Returns 1 iff
-// x is optimal (or on failure, with net->err set); otherwise an improving
+// path costs (lists of factors, compared with CmpProducts()).  Returns 1 iff x
+// is optimal (or on failure, with net->err set); otherwise an improving
 // cycle has been pushed (one unit) and 0 is returned.
 static int ModeCertify(Net* net, int* x, int R, int m, const double* pot, const double* cup) {
   const int V = R + m;
@@ -1056,7 +1061,8 @@ static int ModeCertify(Net* net, int* x, int R, int m, const double* pot, const 
         goto ModeCertify_ret;
       }
     }
-    // Bellman-Ford from a virtual source; a path's cost is log(prod num / prod den)
+    // Bellman-Ford from a virtual source; a path's cost is
+    // log(prod num / prod den)
     lists = S_CAST(U32Vec*, calloc(2 * S_CAST(size_t, V), sizeof(U32Vec)));
     if ((!lists) || IntVecAssign(net, &iw, S_CAST(size_t, V))) {
       NetFail(net, kFisherNetMemLimit);
@@ -1074,7 +1080,8 @@ static int ModeCertify(Net* net, int* x, int R, int m, const double* pot, const 
       for (int k = 0; k < nte; ++k) {
         const CertEdge* e = &te.p[k];
         const uint32_t f = e->up? (S_CAST(uint32_t, x[e->q]) + 1) : S_CAST(uint32_t, x[e->q]);
-        // relax iff cost(u) + cost(e) < cost(v), i.e. num_u den_v (f if up) < num_v den_u (f if down)
+        // relax iff cost(u) + cost(e) < cost(v), i.e.
+        //   num_u den_v (f if up) < num_v den_u (f if down)
         lhs.n = 0;
         rhs.n = 0;
         if (U32VecAppend(net, &lhs, &num[e->u]) || U32VecAppend(net, &lhs, &den[e->v]) ||
@@ -1097,7 +1104,8 @@ static int ModeCertify(Net* net, int* x, int R, int m, const double* pot, const 
         goto ModeCertify_ret;
       }
     }
-    // still relaxing after V + 1 passes: the predecessor graph has an improving cycle
+    // still relaxing after V + 1 passes: the predecessor graph has an
+    // improving cycle
     int v = lastv;
     for (int z = 0; z < V; ++z) {
       if (pe[v] < 0) {
@@ -1155,14 +1163,14 @@ static int ModeCertify(Net* net, int* x, int R, int m, const double* pot, const 
   return result;
 }
 
-// ---- bounds for the remaining NR x m problem (rows r, columns c[0..m-1]) ----
+// --- bounds for the remaining NR x m problem (rows r, columns c[0..m-1]) ---
 // Cells' factorial-product hash and double-double value (-sum lfact).
-static void CellsHashVal(const Net* net, const int* cells, int n, uint64_t* h_out, dd_real* v_out) {
+static void CellsHashVal(const Net* net, const int* cells, int n, uint64_t* h_out, ddu_real* v_out) {
   uint64_t h = 0;
-  dd_real v = ddr_make(0., 0.);
+  ddu_real v = ddu_make(0., 0.);
   for (int q = 0; q < n; ++q) {
     h += net->FH[cells[q]];
-    v = ddr_sloppier_sub(v, DLF(net, cells[q]));
+    v = ddu_sub(v, DLF(net, cells[q]));
   }
   *h_out = h;
   *v_out = v;
@@ -1170,9 +1178,9 @@ static void CellsHashVal(const Net* net, const int* cells, int n, uint64_t* h_ou
 // Mode of a two-way split: maximize -sum_i [lf(x_i) + lf(r_i - x_i)] subject
 // to sum x = c0, 0 <= x_i <= r_i (an n x 2 table with row totals r and
 // first-column total c0, or a 2 x n table with column totals r and first-row
-// total c0).  Separable concave: proportional start, greedy fill, then pairwise
-// exchanges while one is (exactly) an improvement.
-static double ModeTwoWay(Net* net, const int* r, int n, long long c0, uint64_t* h_out, dd_real* v_out) {
+// total c0).  Separable concave: proportional start, greedy fill, then
+// pairwise exchanges while one is (exactly) an improvement.
+static double ModeTwoWay(Net* net, const int* r, int n, long long c0, uint64_t* h_out, ddu_real* v_out) {
   const double* LF = net->LF;
   int xbuf[64];
   int* x = xbuf;
@@ -1208,7 +1216,8 @@ static double ModeTwoWay(Net* net, const int* r, int n, long long c0, uint64_t* 
     ++x[bi];
   }
   while (1) {
-    // move a unit from j to i while it helps: (r_i - x_i) x_j > (x_i + 1)(r_j - x_j + 1)
+    // move a unit from j to i while it helps:
+    //   (r_i - x_i) x_j > (x_i + 1)(r_j - x_j + 1)
     int bi = -1;
     int bj = -1;
     double br = 1.;
@@ -1223,7 +1232,8 @@ static double ModeTwoWay(Net* net, const int* r, int n, long long c0, uint64_t* 
         if (nn <= dd) {
           continue;
         }
-        const double ratio = S_CAST(double, nn) / S_CAST(double, dd);  // only ranks the improving exchanges
+        // only ranks the improving exchanges
+        const double ratio = S_CAST(double, nn) / S_CAST(double, dd);
         if ((bi < 0) || (ratio > br)) {
           bi = i;
           bj = j;
@@ -1243,10 +1253,10 @@ static double ModeTwoWay(Net* net, const int* r, int n, long long c0, uint64_t* 
   }
   if (h_out) {
     uint64_t h = 0;
-    dd_real vd = ddr_make(0., 0.);
+    ddu_real vd = ddu_make(0., 0.);
     for (int i = 0; i < n; ++i) {
       h += net->FH[x[i]] + net->FH[r[i] - x[i]];
-      vd = ddr_sloppier_sub(ddr_sloppier_sub(vd, DLF(net, x[i])), DLF(net, r[i] - x[i]));
+      vd = ddu_sub(ddu_sub(vd, DLF(net, x[i])), DLF(net, r[i] - x[i]));
     }
     *h_out = h;
     *v_out = vd;
@@ -1260,7 +1270,7 @@ static double ModeTwoWay(Net* net, const int* r, int n, long long c0, uint64_t* 
 // -log(x_ij)), push one unit around it, repeat; then certify optimality
 // exactly (ModeCertify(), which pushes any improving cycle the tolerances
 // hid).  Start from proportional rounding + northwest corner.
-static double ModeGeneral(Net* net, const int* r, const int* c, int m, uint64_t* h_out, dd_real* v_out) {
+static double ModeGeneral(Net* net, const int* r, const int* c, int m, uint64_t* h_out, ddu_real* v_out) {
   const int R = net->NR;
   const int V = R + m;
   if (IntVecAssign(net, &net->mode_i, S_CAST(size_t, R * m + m + V)) ||
@@ -1288,7 +1298,7 @@ static double ModeGeneral(Net* net, const int* r, const int* c, int m, uint64_t*
   if (N == 0) {
     if (h_out) {
       *h_out = 0;
-      *v_out = ddr_make(0., 0.);
+      *v_out = ddu_make(0., 0.);
     }
     return 0.;
   }
@@ -1366,7 +1376,8 @@ static double ModeGeneral(Net* net, const int* r, const int* c, int m, uint64_t*
         v = u;
       } while (v != start);
       if (gain <= 1e-12) {
-        break;  // too small to trust in double precision; decided exactly below
+        // too small to trust in double precision; decided exactly below
+        break;
       }
       v = start;
       do {
@@ -1395,7 +1406,7 @@ static double ModeGeneral(Net* net, const int* r, const int* c, int m, uint64_t*
 // Value of the most probable completion (the mode).  If h_out is non-null, the
 // mode table's factorial-product hash and double-double value are written to
 // *h_out and *v_out.  On failure, net->err is set.
-static double MaxCompletion(Net* net, const int* r, const int* c, int m, uint64_t* h_out, dd_real* v_out) {
+static double MaxCompletion(Net* net, const int* r, const int* c, int m, uint64_t* h_out, ddu_real* v_out) {
   const int NR = net->NR;
   const double* LF = net->LF;
   if (m <= 2) {
@@ -1443,7 +1454,7 @@ static double MaxCompletion(Net* net, const int* r, const int* c, int m, uint64_
   if (N == 0) {
     if (h_out) {
       *h_out = 0;
-      *v_out = ddr_make(0., 0.);
+      *v_out = ddu_make(0., 0.);
     }
     return 0.;
   }
@@ -1482,7 +1493,8 @@ static double MaxCompletion(Net* net, const int* r, const int* c, int m, uint64_
     int b0 = 0;
     int b1 = 0;
     int b2 = 0;
-    // gain > 0 iff num > den; improving cycles are ranked by num/den in double precision
+    // gain > 0 iff num > den; improving cycles are ranked by num/den in double
+    // precision
     double br = 1.;
     for (int i1 = 0; i1 < 3; ++i1) {
       for (int i2 = 0; i2 < 3; ++i2) {
@@ -1513,7 +1525,8 @@ static double MaxCompletion(Net* net, const int* r, const int* c, int m, uint64_
         }
       }
     }
-    // 6-cycles: +(p0,j0) -(p0,j1) +(p1,j1) -(p1,j2) +(p2,j2) -(p2,j0), over row orders
+    // 6-cycles, over row orders:
+    //   +(p0,j0) -(p0,j1) +(p1,j1) -(p1,j2) +(p2,j2) -(p2,j0)
     for (int pq = 0; pq < 6; ++pq) {
       const int p0 = kPerm3[pq][0];
       const int p1 = kPerm3[pq][1];
@@ -1633,8 +1646,8 @@ static double ConcentrateBound(Net* net, const int* caps_in, int ncap, const int
   }
   return v;
 }
-// Most even split of t over caps (water-filling): max of -sum lfact(x), sum x =
-// t, x <= caps (caps sorted ascending).
+// Most even split of t over caps (water-filling): max of -sum lfact(x)
+// subject to sum x = t, x <= caps (caps sorted ascending).
 static double EvenSplitMaxSorted(const double* LF, const int* caps, int n, long long t) {
   double v = 0.;
   for (int i = 0; i < n; ++i) {
@@ -1679,9 +1692,9 @@ static BoolErr BoundsLazy(Net* net, Node* nd, const int* c, int m) {
   for (int i = 0; i < NR; ++i) {
     N += nd->r[i];
   }
-  dd_real t = DLF(net, N);
+  ddu_real t = DLF(net, N);
   for (int i = 0; i < NR; ++i) {
-    t = ddr_sloppier_sub(t, DLF(net, nd->r[i]));
+    t = ddu_sub(t, DLF(net, nd->r[i]));
   }
   nd->logt = t.x[0];
   nd->logtl = t.x[1];
@@ -1731,24 +1744,24 @@ typedef struct LastCtxStruct {
 static inline double Gi(const Net* net, const LastCtx* L, int i, int x) {
   return net->LF[x] + net->LF[L->r[i] - x];
 }
-static inline dd_real GiD(const Net* net, const LastCtx* L, int i, int x) {
-  return ddr_sloppier_add(DLF(net, x), DLF(net, L->r[i] - x));
+static inline ddu_real GiD(const Net* net, const LastCtx* L, int i, int x) {
+  return ddu_add(DLF(net, x), DLF(net, L->r[i] - x));
 }
-static inline dd_real LogTotD(const Net* net, const LastCtx* L, int j, long long m) {
-  return ddr_sloppier_sub(ddr_sloppier_sub(ddr_sloppier_sub(DLF(net, L->S[j]), DLF(net, m)), DLF(net, L->S[j] - m)), ddr_make(L->sumlf[j], L->sumlfl[j]));
+static inline ddu_real LogTotD(const Net* net, const LastCtx* L, int j, long long m) {
+  return ddu_sub(ddu_sub(ddu_sub(DLF(net, L->S[j]), DLF(net, m)), DLF(net, L->S[j] - m)), ddu_make(L->sumlf[j], L->sumlfl[j]));
 }
 // Resolve the entries srt[q0..) whose value is inside the tie window at a leaf
 // with completion value tvD and completion hash leafh; adds their
 // contributions (scale w relative to the list's cum scaling).
-static void ResolveWindow(Net* net, LastCtx* L, size_t q0, double lim_win, dd_real tvD, uint64_t leafh, double w) {
-  const dd_real pmaxD = ddr_make(L->pmax, L->pmaxl);
-  const dd_real vobsD = ddr_make(L->vobs, L->vobsl);
+static void ResolveWindow(Net* net, LastCtx* L, size_t q0, double lim_win, ddu_real tvD, uint64_t leafh, double w) {
+  const ddu_real pmaxD = ddu_make(L->pmax, L->pmaxl);
+  const ddu_real vobsD = ddu_make(L->vobs, L->vobsl);
   const double eps = net->kTieEpsDD;
   for (size_t q = q0; (q < L->n) && (L->srt[q].v <= lim_win); ++q) {
     const Entry* e = &L->srt[q];
-    const double wt = e->f * ddr_exp_to_double(ddr_sloppier_sub(ddr_make(e->v, e->vl), pmaxD));
-    const dd_real diff = ddr_sloppier_sub(ddr_sloppier_add(ddr_make(e->v, e->vl), tvD), vobsD);
-    const double d = diff.x[0] + diff.x[1];
+    const double wt = e->f * ddu_exp_to_double(ddu_sub(ddu_make(e->v, e->vl), pmaxD));
+    const ddu_real diff = ddu_sub(ddu_add(ddu_make(e->v, e->vl), tvD), vobsD);
+    const double d = ddu_to_double(diff);
     // outside the margin, the sign of d is reliable whatever the hashes say
     // (equal hashes there can only be a collision)
     if (fabs(d) > eps) {
@@ -1857,7 +1870,7 @@ static void LastTail(const Net* net, LastCtx* L, int j, long long m, double fixe
   const int xhi = S_CAST(int, MINV(S_CAST(long long, L->r[j - 1]), m));
   double local = 0.;
   double prev = 0.;
-  const dd_real baseD = ddr_sloppier_sub(ddr_sloppier_add(ddr_make(L->pmax, L->pmaxl), ddr_make(fixed, fixedl)), ddr_make(L->vobs, L->vobsl));
+  const ddu_real baseD = ddu_sub(ddu_add(ddu_make(L->pmax, L->pmaxl), ddu_make(fixed, fixedl)), ddu_make(L->vobs, L->vobsl));
   // term(x) = exp(base - g_{j-1}(x) + LogTot(j-1, m-x)); consecutive terms
   // differ by a rational factor:
   // x -> x+1: (r-x)(m-x) / ((x+1)(S-m+x+1)), with r = r_{j-1}, S = S_{j-1}
@@ -1868,7 +1881,7 @@ static void LastTail(const Net* net, LastCtx* L, int j, long long m, double fixe
   int since = 64;
   for (int x = xs; (x >= xlo) && (x <= xhi); x += dir) {
     if (since >= 64) {
-      term = ddr_exp_to_double(ddr_sloppier_add(ddr_sloppier_sub(baseD, GiD(net, L, j - 1, x)), LogTotD(net, L, j - 1, m - x)));
+      term = ddu_exp_to_double(ddu_add(ddu_sub(baseD, GiD(net, L, j - 1, x)), LogTotD(net, L, j - 1, m - x)));
       since = 0;
     } else {
       const double xp = x - dir;  // previous x
@@ -1883,9 +1896,9 @@ static void LastTail(const Net* net, LastCtx* L, int j, long long m, double fixe
   }
   AccAdd(L->acc, local * L->cum_all);
 }
-// count of entries with v <= lim via the bucket index: bucket(v) = floor((v -
-// vmin) * inv) is monotone in v, so entries in lower buckets are all <= lim and
-// entries in higher buckets all > lim.
+// count of entries with v <= lim via the bucket index:
+// bucket(v) = floor((v - vmin) * inv) is monotone in v, so entries in lower
+// buckets are all <= lim and entries in higher buckets all > lim.
 static inline size_t BucketCount(const Entry* a, const uint32_t* bidx, double vmin, double inv, int nb, double lim) {
   if (lim < vmin) {
     return 0;
@@ -1920,12 +1933,12 @@ static inline size_t Advance(const Entry* a, size_t n, size_t lo, double lim) {
 static inline double L2TV(const Net* net, const LastCtx* L, double fixed, long long m, int x) {
   return fixed - Gi(net, L, 1, x) - Gi(net, L, 0, S_CAST(int, (m - x)));
 }
-static inline dd_real L2TVD(const Net* net, const LastCtx* L, double fixed, double fixedl, long long m, int x) {
-  return ddr_sloppier_sub(ddr_sloppier_sub(ddr_make(fixed, fixedl), GiD(net, L, 1, x)), GiD(net, L, 0, S_CAST(int, (m - x))));
+static inline ddu_real L2TVD(const Net* net, const LastCtx* L, double fixed, double fixedl, long long m, int x) {
+  return ddu_sub(ddu_sub(ddu_make(fixed, fixedl), GiD(net, L, 1, x)), GiD(net, L, 0, S_CAST(int, (m - x))));
 }
 // exact leaf weight
-static inline double L2WX(const Net* net, const LastCtx* L, dd_real baseD, long long m, int x) {
-  return ddr_exp_to_double(ddr_sloppier_sub(ddr_sloppier_sub(baseD, GiD(net, L, 1, x)), GiD(net, L, 0, S_CAST(int, (m - x)))));
+static inline double L2WX(const Net* net, const LastCtx* L, ddu_real baseD, long long m, int x) {
+  return ddu_exp_to_double(ddu_sub(ddu_sub(baseD, GiD(net, L, 1, x)), GiD(net, L, 0, S_CAST(int, (m - x)))));
 }
 // j == 2 level: leaves along x = d[1] outward from the mode x0. tv(x) is
 // concave in x, so moving outward tv falls, the count threshold thr - tv rises
@@ -1940,7 +1953,7 @@ static void Level2Fast(Net* net, LastCtx* L, long long m, double fixed, double f
   if (Poll(net, 64)) {
     return;
   }
-  const dd_real baseD = ddr_sloppier_sub(ddr_sloppier_add(ddr_make(L->pmax, L->pmaxl), ddr_make(fixed, fixedl)), ddr_make(L->vobs, L->vobsl));
+  const ddu_real baseD = ddu_sub(ddu_add(ddu_make(L->pmax, L->pmaxl), ddu_make(fixed, fixedl)), ddu_make(L->vobs, L->vobsl));
   const int xlo = S_CAST(int, MAXV(0LL, m - r0));
   const int xhi = S_CAST(int, MINV(S_CAST(long long, r1), m));
   size_t lo0 = 0;
@@ -2020,7 +2033,8 @@ static void Level2Fast(Net* net, LastCtx* L, long long m, double fixed, double f
     // leaves until the first fully counted one
     for (;;) {
       {
-        const double lim_def = L->vobs - kTieEps - tv;  // entries <= lim_def: strictly less probable
+        // entries <= lim_def: strictly less probable
+        const double lim_def = L->vobs - kTieEps - tv;
         const uint64_t leafh = fixedh + FH[x] + FH[r1 - x] + FH[m - x] + FH[r0 - m + x];
         if (L->leafrec) {
           LeafRec lr;
@@ -2073,16 +2087,19 @@ static void Level2Fast(Net* net, LastCtx* L, long long m, double fixed, double f
     const int di = (dir > 0)? 0 : 1;
     const int st = x + dir;  // first tail x; x is the fully counted leaf
     const long long N2 = S_CAST(long long, r0) + r1;
-    const double wfull = w;  // weight at the fully counted leaf (the direct tail loop overwrites w)
+    // weight at the fully counted leaf (the direct tail loop overwrites w)
+    const double wfull = w;
     int reused = 0;
     if (L->pt_ok[di] && (L->pt_reuse[di] < kTailReuseMax)) {
       const long long dm = m - L->pt_m[di];
       const int ds = st - L->pt_s[di];
       if ((di == 0) && (dm == 1) && (ds <= 0)) {
-        // U_{m}(c) = [(N - m') U_{m'}(c) + (r1 - c + 1) h_{m'}(c - 1)] / (m' + 1), m' = m - 1, c = previous start
+        // U_{m}(c) =
+        //   [(N - m') U_{m'}(c) + (r1 - c + 1) h_{m'}(c - 1)] / (m' + 1),
+        // m' = m - 1, c = previous start
         const long long mp = L->pt_m[di];
         const int c = L->pt_s[di];
-        double U = ddr_exp_to_double(ddr_sloppier_sub(ddr_make(fixed, fixedl), ddr_make(L->pt_fixed[di], L->pt_fixedl[di]))) * (S_CAST(double, (N2 - mp)) * L->pt_sum[di] + S_CAST(double, (r1 - c + 1)) * L->pt_wfull[di]) / S_CAST(double, (mp + 1));
+        double U = ddu_exp_to_double(ddu_sub(ddu_make(fixed, fixedl), ddu_make(L->pt_fixed[di], L->pt_fixedl[di]))) * (S_CAST(double, (N2 - mp)) * L->pt_sum[di] + S_CAST(double, (r1 - c + 1)) * L->pt_wfull[di]) / S_CAST(double, (mp + 1));
         double ww = w;
         for (int xx = x; xx + 1 <= c - 1; ++xx) {
           ww *= S_CAST(double, (r1 - xx)) * (m - xx) / (S_CAST(double, (xx + 1)) * (r0 - m + xx + 1));
@@ -2091,7 +2108,8 @@ static void Level2Fast(Net* net, LastCtx* L, long long m, double fixed, double f
         local = U;
         reused = 1;
       } else if ((di == 1) && (dm == -1) && (ds >= 0)) {
-        // D_m(c) = [(m + 1) D_{m+1}(c) + (r1 - c) h_m(c)] / (N - m), m + 1 = previous m, c = previous start
+        // D_m(c) = [(m + 1) D_{m+1}(c) + (r1 - c) h_m(c)] / (N - m),
+        // m + 1 = previous m, c = previous start
         const int c = L->pt_s[di];
         double ww = w;
         double add = 0.;
@@ -2101,7 +2119,7 @@ static void Level2Fast(Net* net, LastCtx* L, long long m, double fixed, double f
             add += ww;
           }
         }
-        local = (S_CAST(double, (m + 1)) * ddr_exp_to_double(ddr_sloppier_sub(ddr_make(fixed, fixedl), ddr_make(L->pt_fixed[di], L->pt_fixedl[di]))) * L->pt_sum[di] + S_CAST(double, (r1 - c)) * ww) / S_CAST(double, (N2 - m)) + add;
+        local = (S_CAST(double, (m + 1)) * ddu_exp_to_double(ddu_sub(ddu_make(fixed, fixedl), ddu_make(L->pt_fixed[di], L->pt_fixedl[di]))) * L->pt_sum[di] + S_CAST(double, (r1 - c)) * ww) / S_CAST(double, (N2 - m)) + add;
         reused = 1;
       }
     }
@@ -2109,8 +2127,9 @@ static void Level2Fast(Net* net, LastCtx* L, long long m, double fixed, double f
       ++L->pt_reuse[di];
     } else {
       L->pt_reuse[di] = 0;
-      // tight tail loop: integer-free float recurrence on (num1, num2, den1, den2)
-      // dir>0: ratio(x) = (r1-x)(m-x) / ((x+1)(r0-m+x+1)); dir<0: x (r0-m+x) / ((r1-x+1)(m-x+1))
+      // tight tail loop: integer-free float recurrence on (n1, n2, d1, d2)
+      // dir>0: ratio(x) = (r1-x)(m-x) / ((x+1)(r0-m+x+1))
+      // dir<0: ratio(x) = x (r0-m+x) / ((r1-x+1)(m-x+1))
       double a1;  // factors at the current x; each changes by -1 / +1 per step
       double a2;
       double b1;
@@ -2126,8 +2145,10 @@ static void Level2Fast(Net* net, LastCtx* L, long long m, double fixed, double f
         b1 = r1 - x + 1;
         b2 = S_CAST(double, (m - x + 1));
       }
-      const long long nsteps = (dir > 0)? (xhi - x) : (x - xlo);  // steps available after x
-      local = 0.;  // the leaf at x was already counted in full; the tail starts at x + dir
+      // steps available after x
+      const long long nsteps = (dir > 0)? (xhi - x) : (x - xlo);
+      // the leaf at x was already counted in full; the tail starts at x + dir
+      local = 0.;
       // ratio(t) = n_t / d_t with n_t = a1 a2, d_t = b1 b2; ratios decrease
       // outward (log-concave), so once n < d the remaining tail after weight w
       // is <= w n / (d - n).
@@ -2168,7 +2189,8 @@ static void Level2Fast(Net* net, LastCtx* L, long long m, double fixed, double f
         if ((nn < dd) && (w * nn < kTailEps * local * (dd - nn))) {
           break;
         }
-        const double ratio = nn / dd;  // keep the divide off the w dependency chain
+        // keep the divide off the w dependency chain
+        const double ratio = nn / dd;
         w *= ratio;
         local += w;
         a1 -= 1.;
@@ -2194,9 +2216,9 @@ static void Level2Fast(Net* net, LastCtx* L, long long m, double fixed, double f
 static int LastLevel(Net* net, LastCtx* L, int j, long long m, double fixed, double fixedl, uint64_t fixedh) {
   const double kTieEps = net->kTieEps;
   if (j == 1) {
-    const dd_real tvD = ddr_sloppier_sub(ddr_make(fixed, fixedl), GiD(net, L, 0, S_CAST(int, m)));
+    const ddu_real tvD = ddu_sub(ddu_make(fixed, fixedl), GiD(net, L, 0, S_CAST(int, m)));
     const double tv = fixed - Gi(net, L, 0, S_CAST(int, m));
-    const double w = ddr_exp_to_double(ddr_sloppier_sub(ddr_sloppier_add(ddr_make(L->pmax, L->pmaxl), tvD), ddr_make(L->vobs, L->vobsl)));
+    const double w = ddu_exp_to_double(ddu_sub(ddu_add(ddu_make(L->pmax, L->pmaxl), tvD), ddu_make(L->vobs, L->vobsl)));
     const uint64_t leafh = fixedh + net->FH[m] + net->FH[L->r[0] - m];
     const double lim_def = L->vobs - kTieEps - tv;
     if (L->leafrec) {
@@ -2223,7 +2245,7 @@ static int LastLevel(Net* net, LastCtx* L, int j, long long m, double fixed, dou
   int md[kFisherNetMaxRows + 1];
   const double gmax = GroupMax(net, L, j, m, md);
   if (L->pmax + fixed + gmax <= L->vobs - kTieEps) {
-    AccAdd(L->acc, ddr_exp_to_double(ddr_sloppier_sub(ddr_sloppier_add(ddr_sloppier_add(ddr_make(L->pmax, L->pmaxl), ddr_make(fixed, fixedl)), LogTotD(net, L, j, m)), ddr_make(L->vobs, L->vobsl))) * L->cum_all);
+    AccAdd(L->acc, ddu_exp_to_double(ddu_sub(ddu_add(ddu_add(ddu_make(L->pmax, L->pmaxl), ddu_make(fixed, fixedl)), LogTotD(net, L, j, m)), ddu_make(L->vobs, L->vobsl))) * L->cum_all);
     return 1;
   }
   if ((j != 2) && (L->pmin + fixed + GroupMin(net, L, j, m) > L->thr)) {
@@ -2238,7 +2260,7 @@ static int LastLevel(Net* net, LastCtx* L, int j, long long m, double fixed, dou
   const int xhi = S_CAST(int, MINV(S_CAST(long long, L->r[j - 1]), m));
   for (int dir = 1; dir >= -1; dir -= 2) {
     for (int x = (dir > 0)? x0 : (x0 - 1); (x >= xlo) && (x <= xhi); x += dir) {
-      const dd_real fD = ddr_sloppier_sub(ddr_make(fixed, fixedl), GiD(net, L, j - 1, x));
+      const ddu_real fD = ddu_sub(ddu_make(fixed, fixedl), GiD(net, L, j - 1, x));
       const int full = LastLevel(net, L, j - 1, m - x, fD.x[0], fD.x[1], fixedh + net->FH[x] + net->FH[L->r[j - 1] - x]);
       if (net->err) {
         return 0;
@@ -2384,7 +2406,7 @@ static BoolErr SortSegments(Net* net, Entry* out) {
     }
     seg[w++] = S_CAST(uint32_t, buf->n);
     net->seg.n = w;
-    // coalesce neighbours that are already in order (last of i <= first of i+1)
+    // coalesce neighbours already in order (last of i <= first of i+1)
     size_t w2 = 1;
     for (size_t i = 1; i + 1 < net->seg.n; ++i) {
       if (buf->p[seg[i] - 1].v > buf->p[seg[i]].v) {
@@ -2522,7 +2544,7 @@ static BoolErr MergeRuns(Net* net, const NodeVec* mothers, const Run* runs, size
       return 1;
     }
     for (uint32_t q = R->lo; q < R->hi; ++q) {
-      const dd_real v = ddr_sloppier_add(ddr_make(me[q].v, me[q].vl), ddr_make(R->colv, R->colvl));
+      const ddu_real v = ddu_add(ddu_make(me[q].v, me[q].vl), ddu_make(R->colv, R->colvl));
       Entry* d = &dst[q - R->lo];
       d->v = v.x[0];
       d->h = me[q].h + R->ch;
@@ -2533,7 +2555,8 @@ static BoolErr MergeRuns(Net* net, const NodeVec* mothers, const Run* runs, size
     out->n = R->hi - R->lo;
     return 0;
   }
-  // Build in a reusable scratch buffer; the final sort pass writes into the arena.
+  // Build in a reusable scratch buffer; the final sort pass writes into the
+  // arena.
   EntryVec* buf = &net->mbuf;
   buf->n = 0;
   if (append) {
@@ -2610,7 +2633,7 @@ static BoolErr MergeRuns(Net* net, const NodeVec* mothers, const Run* runs, size
       tab[p].h = h;
       tab[p].ix = S_CAST(int32_t, buf->n);
       {
-        const dd_real v = ddr_sloppier_add(ddr_make(me[q].v, me[q].vl), ddr_make(colv, colvl));
+        const ddu_real v = ddu_add(ddu_make(me[q].v, me[q].vl), ddu_make(colv, colvl));
         Entry e;
         e.v = v.x[0];
         e.h = h;
@@ -2729,16 +2752,16 @@ typedef struct StageCtxStruct {
   size_t nsrt;
   const double* cum;
   double pmax, v0;
-  dd_real pmaxD;
+  ddu_real pmaxD;
   uint32_t single;
   const int* r;
   int x[kFisherNetMaxRows];
   // grouped enumeration
   const int* crem;
   int mcols;
-  dd_real KD;
+  ddu_real KD;
   long long S[kFisherNetMaxRows + 1];
-  dd_real slf[kFisherNetMaxRows + 1];
+  ddu_real slf[kFisherNetMaxRows + 1];
   double cumall;
   int* gub_cc;   // GroupUB() scratch: the later columns plus one more
 } StageCtx;
@@ -2815,11 +2838,11 @@ static int Body(StageCtx* sc) {
   const int* r = sc->r;
   const int* x = sc->x;
   const double kTieEps = net->kTieEps;
-  dd_real colvD = ddr_make(0., 0.);
+  ddu_real colvD = ddu_make(0., 0.);
   uint64_t ch = 0;
   int dr[kFisherNetMaxRows];
   for (int q = 0; q < nr; ++q) {
-    colvD = ddr_sloppier_sub(colvD, DLF(net, x[q]));
+    colvD = ddu_sub(colvD, DLF(net, x[q]));
     ch += net->FH[x[q]];
     dr[q] = r[q] - x[q];
   }
@@ -2862,7 +2885,7 @@ static int Body(StageCtx* sc) {
     }
   }
   if (pre) {
-    AccAdd(sc->acc, ddr_exp_to_double(ddr_sloppier_sub(ddr_sloppier_add(ddr_sloppier_add(sc->pmaxD, colvD), ddr_make(dn->logt, dn->logtl)), ddr_make(vobs, sc->vobsl))) * sc->cum[pre]);
+    AccAdd(sc->acc, ddu_exp_to_double(ddu_sub(ddu_add(ddu_add(sc->pmaxD, colvD), ddu_make(dn->logt, dn->logtl)), ddu_make(vobs, sc->vobsl))) * sc->cum[pre]);
   }
   if (keep_end > pre) {
     RunVec* rv = &net->druns.p[di];
@@ -2926,7 +2949,8 @@ static double GroupUB(const StageCtx* sc, int j, int mrem, double fixedv) {
   const int* x = sc->x;
   const int* crem = sc->crem;
   const int mcols = sc->mcols;
-  // column-wise: this column (fixed cells + even split of mrem over free rows) + each later column
+  // column-wise: this column (fixed cells + even split of mrem over free
+  // rows) + each later column
   int caps[kFisherNetMaxRows];
   for (int q = 0; q < nr; ++q) {
     caps[q] = (q < j)? r[q] : (r[q] - x[q]);
@@ -2936,7 +2960,8 @@ static double GroupUB(const StageCtx* sc, int j, int mrem, double fixedv) {
   for (int l = 0; l < mcols; ++l) {
     cw += EvenSplitMaxSorted(LF, caps, nr, crem[l]);
   }
-  // row-wise: fixed rows split r_i - x_i over later columns; free rows split r_i over {mrem} + later columns
+  // row-wise: fixed rows split r_i - x_i over later columns; free rows split
+  // r_i over {mrem} + later columns
   int* cc = sc->gub_cc;
   int nc = 0;
   int ins = 0;
@@ -2970,7 +2995,7 @@ static inline double Fval(StageCtx* sc, int mrem, int t) {
   return ExactF(sc);
 }
 // grouped enumeration: rows j..nr-1 fixed, rows 0..j-1 free with sum mrem
-static void Rec(StageCtx* sc, int j, int mrem, double fixedv, dd_real fixedt) {
+static void Rec(StageCtx* sc, int j, int mrem, double fixedv, ddu_real fixedt) {
   Net* net = sc->net;
   int* x = sc->x;
   const int* r = sc->r;
@@ -2981,8 +3006,8 @@ static void Rec(StageCtx* sc, int j, int mrem, double fixedv, dd_real fixedt) {
     return;
   }
   if (sc->pmax + GroupUB(sc, j, mrem, fixedv) <= vobs - net->kTieEps) {
-    const dd_real lt = ddr_sloppier_sub(ddr_sloppier_sub(ddr_sloppier_sub(DLF(net, sc->S[j]), DLF(net, mrem)), DLF(net, sc->S[j] - mrem)), sc->slf[j]);
-    AccAdd(sc->acc, ddr_exp_to_double(ddr_sloppier_sub(ddr_sloppier_add(ddr_sloppier_add(ddr_sloppier_add(sc->pmaxD, sc->KD), fixedt), lt), ddr_make(vobs, sc->vobsl))) * sc->cumall);
+    const ddu_real lt = ddu_sub(ddu_sub(ddu_sub(DLF(net, sc->S[j]), DLF(net, mrem)), DLF(net, sc->S[j] - mrem)), sc->slf[j]);
+    AccAdd(sc->acc, ddu_exp_to_double(ddu_sub(ddu_add(ddu_add(ddu_add(sc->pmaxD, sc->KD), fixedt), lt), ddu_make(vobs, sc->vobsl))) * sc->cumall);
     return;
   }
   const int lo = S_CAST(int, MAXV(0LL, mrem - sc->S[j - 1]));
@@ -3068,7 +3093,7 @@ static void Rec(StageCtx* sc, int j, int mrem, double fixedv, dd_real fixedt) {
       }
     }
     // tails [lo, a-1] and [b+1, hi2]: all fully counted
-    const dd_real base = ddr_sloppier_sub(ddr_sloppier_add(ddr_sloppier_add(sc->pmaxD, sc->KD), fixedt), ddr_make(vobs, sc->vobsl));
+    const ddu_real base = ddu_sub(ddu_add(ddu_add(sc->pmaxD, sc->KD), fixedt), ddu_make(vobs, sc->vobsl));
 #ifdef FISHER_DEBUG_OVERRIDES
     if (g_gcheck) {
       // debug builds only: keeps exit() and stderr out of normal builds
@@ -3092,7 +3117,7 @@ static void Rec(StageCtx* sc, int j, int mrem, double fixedv, dd_real fixedt) {
       if ((t < lo) || (t > hi2)) {
         continue;
       }
-      double w = ddr_exp_to_double(ddr_sloppier_sub(ddr_sloppier_sub(ddr_sloppier_sub(ddr_sloppier_sub(base, DLF(net, t)), DLF(net, r1 - t)), DLF(net, mrem - t)), DLF(net, r0 - mrem + t)));
+      double w = ddu_exp_to_double(ddu_sub(ddu_sub(ddu_sub(ddu_sub(base, DLF(net, t)), DLF(net, r1 - t)), DLF(net, mrem - t)), DLF(net, r0 - mrem + t)));
       double sum = 0.;
       int since = 0;
       for (;;) {
@@ -3107,7 +3132,7 @@ static void Rec(StageCtx* sc, int j, int mrem, double fixedv, dd_real fixedt) {
         }
         t = tn;
         if (++since >= 64) {
-          w = ddr_exp_to_double(ddr_sloppier_sub(ddr_sloppier_sub(ddr_sloppier_sub(ddr_sloppier_sub(base, DLF(net, t)), DLF(net, r1 - t)), DLF(net, mrem - t)), DLF(net, r0 - mrem + t)));
+          w = ddu_exp_to_double(ddu_sub(ddu_sub(ddu_sub(ddu_sub(base, DLF(net, t)), DLF(net, r1 - t)), DLF(net, mrem - t)), DLF(net, r0 - mrem + t)));
           since = 0;
         } else {
           w *= ratio;
@@ -3119,7 +3144,7 @@ static void Rec(StageCtx* sc, int j, int mrem, double fixedv, dd_real fixedt) {
   }
   for (int t = lo; t <= hi2; ++t) {
     x[j - 1] = t;
-    Rec(sc, j - 1, mrem - t, fixedv - net->LF[t], ddr_sloppier_sub(ddr_sloppier_sub(fixedt, DLF(net, t)), DLF(net, r[j - 1] - t)));
+    Rec(sc, j - 1, mrem - t, fixedv - net->LF[t], ddu_sub(ddu_sub(fixedt, DLF(net, t)), DLF(net, r[j - 1] - t)));
     if (net->err) {
       return;
     }
@@ -3144,8 +3169,8 @@ static void SwapNodeVecs(NodeVec* a, NodeVec* b) {
 // resolution.  Returns the pair's weight factor (tie_w for a tie, 1 if the
 // table counts, 0 if not); on failure, net->err is set.
 static double ResolveDeferred(Net* net, const Entry* e, const Run* R, const LeafRec* lr, uint64_t obs_h, double vobs, double vobsl, double tie_w) {
-  const dd_real diff = ddr_sloppier_sub(ddr_sloppier_add(ddr_sloppier_add(ddr_make(e->v, e->vl), ddr_make(R->colv, R->colvl)), ddr_make(lr->tv, lr->tvl)), ddr_make(vobs, vobsl));
-  const double d = diff.x[0] + diff.x[1];
+  const ddu_real diff = ddu_sub(ddu_add(ddu_add(ddu_make(e->v, e->vl), ddu_make(R->colv, R->colvl)), ddu_make(lr->tv, lr->tvl)), ddu_make(vobs, vobsl));
+  const double d = ddu_to_double(diff);
   // outside the margin, the sign of d is reliable whatever the hashes say
   if (fabs(d) > net->kTieEpsDD) {
     return (d < 0.)? 1. : 0.;
@@ -3288,20 +3313,20 @@ static double Core(Net* net, const int32_t* tin, int nr, int nc) {
     return 0.;
   }
   const double* LF = net->LF;
-  dd_real vobsD = ddr_make(0., 0.);
+  ddu_real vobsD = ddu_make(0., 0.);
   uint64_t obs_h = 0;
   for (int q = 0; q < nr * k; ++q) {
-    vobsD = ddr_sloppier_sub(vobsD, DLF(net, t[q]));
+    vobsD = ddu_sub(vobsD, DLF(net, t[q]));
     obs_h += net->FH[t[q]];
   }
   const double vobs = vobsD.x[0];
   const double vobsl = vobsD.x[1];
-  dd_real cnD = ddr_negate(DLF(net, N));
+  ddu_real cnD = ddu_negate(DLF(net, N));
   for (int i = 0; i < nr; ++i) {
-    cnD = ddr_sloppier_add(cnD, DLF(net, row[i]));
+    cnD = ddu_add(cnD, DLF(net, row[i]));
   }
   for (int j = 0; j < k; ++j) {
-    cnD = ddr_sloppier_add(cnD, DLF(net, col[j]));
+    cnD = ddu_add(cnD, DLF(net, col[j]));
   }
   // decisions compare double sums of up to ~nr*k log-factorials; their
   // rounding stays well inside this margin
@@ -3390,14 +3415,14 @@ static double Core(Net* net, const int32_t* tin, int nr, int nc) {
   // hashes, confirmed by value); otherwise the sum is computed as usual.
   if (!net->midp) {
     uint64_t mode_h;
-    dd_real mode_v;
+    ddu_real mode_v;
     const double mode_val = MaxCompletion(net, net->cur.p[0].r, cols, k, &mode_h, &mode_v);
     if (net->err) {
       return 0.;
     }
     if (vobs >= mode_val - kTieEps) {
-      const dd_real d = ddr_sloppier_sub(mode_v, vobsD);
-      if ((mode_h == obs_h) && (fabs(d.x[0] + d.x[1]) <= net->kTieEpsDD)) {
+      const ddu_real d = ddu_sub(mode_v, vobsD);
+      if ((mode_h == obs_h) && (fabs(ddu_to_double(d)) <= net->kTieEpsDD)) {
         return 0.;
       }
     }
@@ -3445,12 +3470,12 @@ static double Core(Net* net, const int32_t* tin, int nr, int nc) {
         const RunVec* runs = &net->prevruns.p[mi];
         double pmin_n = 1e300;
         double pmax_n = -1e300;
-        dd_real pmaxnD = ddr_make(-1e300, 0.);
+        ddu_real pmaxnD = ddu_make(-1e300, 0.);
         for (size_t ri = 0; ri < runs->n; ++ri) {
           const Run* R = &runs->p[ri];
           const Node* M = &net->prevm.p[R->m];
           pmin_n = MINV(pmin_n, M->ents.p[R->lo].v + R->colv);
-          const dd_real top = ddr_sloppier_add(ddr_make(M->ents.p[R->hi - 1].v, M->ents.p[R->hi - 1].vl), ddr_make(R->colv, R->colvl));
+          const ddu_real top = ddu_add(ddu_make(M->ents.p[R->hi - 1].v, M->ents.p[R->hi - 1].vl), ddu_make(R->colv, R->colvl));
           if (top.x[0] > pmax_n) {
             pmax_n = top.x[0];
             pmaxnD = top;
@@ -3462,7 +3487,7 @@ static double Core(Net* net, const int32_t* tin, int nr, int nc) {
         for (size_t ri = 0; ri < runs->n; ++ri) {
           const Run* R = &runs->p[ri];
           const Node* M = &net->prevm.p[R->m];
-          AccAdd(&callA, (M->cumv[R->hi] - M->cumv[R->lo]) * ddr_exp_to_double(ddr_sloppier_sub(ddr_sloppier_add(ddr_make(M->pmaxv, M->pmaxvl), ddr_make(R->colv, R->colvl)), pmaxnD)));
+          AccAdd(&callA, (M->cumv[R->hi] - M->cumv[R->lo]) * ddu_exp_to_double(ddu_sub(ddu_add(ddu_make(M->pmaxv, M->pmaxvl), ddu_make(R->colv, R->colvl)), pmaxnD)));
         }
         const double call = AccGet(&callA);
         net->lvbuf.n = 0;
@@ -3488,7 +3513,7 @@ static double Core(Net* net, const int32_t* tin, int nr, int nc) {
         L.sumlfl[0] = 0.;
         for (int i = 0; i < nr; ++i) {
           L.S[i + 1] = L.S[i] + mo->r[i];
-          const dd_real sl = ddr_sloppier_add(ddr_make(L.sumlf[i], L.sumlfl[i]), DLF(net, mo->r[i]));
+          const ddu_real sl = ddu_add(ddu_make(L.sumlf[i], L.sumlfl[i]), DLF(net, mo->r[i]));
           L.sumlf[i + 1] = sl.x[0];
           L.sumlfl[i + 1] = sl.x[1];
         }
@@ -3513,8 +3538,8 @@ static double Core(Net* net, const int32_t* tin, int nr, int nc) {
           wsuf[q] = wsuf[q + 1] + lvbuf[q].w;
         }
         const double win = 2. * kTieEps;
-        // bucket index over the thresholds: qb[b] = first threshold index whose
-        // bucket is >= b (bucket monotone in q)
+        // bucket index over the thresholds: qb[b] = first threshold index
+        // whose bucket is >= b (bucket monotone in q)
         const double qmin = lvbuf[0].q;
         const double qmax = lvbuf[nl - 1].q;
         const size_t qnb = nl;
@@ -3542,9 +3567,11 @@ static double Core(Net* net, const int32_t* tin, int nr, int nc) {
           }
           const size_t i0 = FirstLeafGe(lvbuf, nl, xmin - win);
           if (i0 == nl) {
-            continue;  // every leaf threshold (with its tie window) is below this run
+            // every leaf threshold (with its tie window) is below this run
+            continue;
           }
-          const size_t i1 = FirstLeafGe(lvbuf, nl, xmax);  // leaves i1.. count the whole run
+          // leaves i1.. count the whole run
+          const size_t i1 = FirstLeafGe(lvbuf, nl, xmax);
           double sum = 0.;
           const size_t len = R->hi - R->lo;
           const size_t nthr = i1 - i0;
@@ -3612,8 +3639,8 @@ static double Core(Net* net, const int32_t* tin, int nr, int nc) {
               }
             }
             sum += (M->cumv[R->hi] - M->cumv[R->lo]) * wsuf[i1];
-            // leaves i1.. take the whole run, except entries in a leaf's window
-            // (q < x <= q + win), which are resolved
+            // leaves i1.. take the whole run, except entries in a leaf's
+            // window (q < x <= q + win), which are resolved
             for (size_t l = i1; (l < nl) && (lvbuf[l].q < xmax); ++l) {
               for (uint32_t e = R->hi; (e-- > R->lo) && (me[e].v + colv > lvbuf[l].q); ) {
                 const double f = ResolveDeferred(net, &me[e], R, &lvbuf[l], obs_h, vobs, vobsl, tie_w);
@@ -3624,7 +3651,7 @@ static double Core(Net* net, const int32_t* tin, int nr, int nc) {
               }
             }
           }
-          AccAdd(&acc, sum * ddr_exp_to_double(ddr_sloppier_sub(ddr_sloppier_add(ddr_make(M->pmaxv, M->pmaxvl), ddr_make(R->colv, R->colvl)), pmaxnD)));
+          AccAdd(&acc, sum * ddu_exp_to_double(ddu_sub(ddu_add(ddu_make(M->pmaxv, M->pmaxvl), ddu_make(R->colv, R->colvl)), pmaxnD)));
         }
         if (MemCheck(net, 0)) {
           return 0.;
@@ -3637,7 +3664,7 @@ static double Core(Net* net, const int32_t* tin, int nr, int nc) {
       const Entry* srt = mo->ents.p;
       const size_t nsrt = mo->ents.n;
       const double pmax = srt[nsrt - 1].v;
-      const dd_real pmaxD = ddr_make(pmax, srt[nsrt - 1].vl);
+      const ddu_real pmaxD = ddu_make(pmax, srt[nsrt - 1].vl);
       if (DoubleVecAssign(net, &net->cum, nsrt + 1)) {
         return 0.;
       }
@@ -3648,7 +3675,7 @@ static double Core(Net* net, const int32_t* tin, int nr, int nc) {
         ca.s = 0.;
         ca.comp = 0.;
         for (size_t q = 0; q < nsrt; ++q) {
-          AccAdd(&ca, srt[q].f * ddr_exp_to_double(ddr_sloppier_sub(ddr_make(srt[q].v, srt[q].vl), pmaxD)));
+          AccAdd(&ca, srt[q].f * ddu_exp_to_double(ddu_sub(ddu_make(srt[q].v, srt[q].vl), pmaxD)));
           cum[q + 1] = AccGet(&ca);
         }
       }
@@ -3672,7 +3699,7 @@ static double Core(Net* net, const int32_t* tin, int nr, int nc) {
         }
         mo->wv_n = nsrt;
         for (size_t q = 0; q < nsrt; ++q) {
-          mo->wv[q] = srt[q].f * ddr_exp_to_double(ddr_sloppier_sub(ddr_make(srt[q].v, srt[q].vl), pmaxD));
+          mo->wv[q] = srt[q].f * ddu_exp_to_double(ddu_sub(ddu_make(srt[q].v, srt[q].vl), pmaxD));
         }
         net->mem_mothers += (mo->wv_n + mo->cumv_n) * sizeof(double);
         if (MemCheck(net, 0)) {
@@ -3702,7 +3729,7 @@ static double Core(Net* net, const int32_t* tin, int nr, int nc) {
         L.sumlfl[0] = 0.;
         for (int i = 0; i < nr; ++i) {
           L.S[i + 1] = L.S[i] + r[i];
-          const dd_real sl = ddr_sloppier_add(ddr_make(L.sumlf[i], L.sumlfl[i]), DLF(net, r[i]));
+          const ddu_real sl = ddu_add(ddu_make(L.sumlf[i], L.sumlfl[i]), DLF(net, r[i]));
           L.sumlf[i + 1] = sl.x[0];
           L.sumlfl[i + 1] = sl.x[1];
         }
@@ -3747,7 +3774,8 @@ static double Core(Net* net, const int32_t* tin, int nr, int nc) {
       sc.single = (nsrt == 1);
       sc.v0 = srt[0].v;
       sc.r = r;
-      // enumerate daughter columns x (sum c, 0 <= x_i <= r_i) with an odometer; x[nr-1] forced
+      // enumerate daughter columns x (sum c, 0 <= x_i <= r_i) with an
+      // odometer; x[nr-1] forced
       int suf[kFisherNetMaxRows + 1];
       suf[nr] = 0;
       for (int i = nr - 1; i >= 0; --i) {
@@ -3757,23 +3785,23 @@ static double Core(Net* net, const int32_t* tin, int nr, int nc) {
         continue;
       }
       if (g_gskip) {
-        // ---- grouped enumeration: rows j..nr-1 fixed, rows 0..j-1 free with sum mrem ----
+        // grouped enumeration: rows j..nr-1 fixed; rows 0..j-1 free, sum mrem
         sc.crem = &cols[s + 1];
         sc.mcols = rem_after;
         const long long Nd = S_CAST(long long, suf[0]) - c;
-        dd_real KD = DLF(net, Nd);
+        ddu_real KD = DLF(net, Nd);
         for (int l = 0; l < sc.mcols; ++l) {
-          KD = ddr_sloppier_sub(KD, DLF(net, sc.crem[l]));
+          KD = ddu_sub(KD, DLF(net, sc.crem[l]));
         }
         sc.KD = KD;
         sc.S[0] = 0;
-        sc.slf[0] = ddr_make(0., 0.);
+        sc.slf[0] = ddu_make(0., 0.);
         for (int q = 0; q < nr; ++q) {
           sc.S[q + 1] = sc.S[q] + r[q];
-          sc.slf[q + 1] = ddr_sloppier_add(sc.slf[q], DLF(net, r[q]));
+          sc.slf[q + 1] = ddu_add(sc.slf[q], DLF(net, r[q]));
         }
         sc.cumall = cum[nsrt];
-        Rec(&sc, nr, c, 0., ddr_make(0., 0.));
+        Rec(&sc, nr, c, 0., ddu_make(0., 0.));
         if (net->err) {
           return 0.;
         }
@@ -3813,8 +3841,9 @@ static double Core(Net* net, const int32_t* tin, int nr, int nc) {
       }
     }
     if (defer_here) {
-      // per node: defer (keep runs) when runs are long on average, i.e. merging
-      // would collapse a lot; otherwise merge into an ordinary list as before
+      // per node: defer (keep runs) when runs are long on average, i.e.
+      // merging would collapse a lot; otherwise merge into an ordinary list as
+      // before
       long long nruns = 0;
       for (size_t d = 0; d < net->nxt.n; ++d) {
         RunVec* rv = &net->druns.p[d];
@@ -3870,15 +3899,16 @@ static double Core(Net* net, const int32_t* tin, int nr, int nc) {
     SwapNodeVecs(&net->cur, &net->nxt);
     ArenaSwap(&net->arena_cur, &net->arena_nxt);
     ArenaClear(&net->arena_nxt);
-    StageRelease(net);  // the old mothers (now in nxt), this stage's runs, map, and buffers
+    // the old mothers (now in nxt), this stage's runs, map, and buffers
+    StageRelease(net);
     if (rem_after == 1) {
       break;
     }
   }
   net->out_arena = nullptr;
   const double Ssum = AccGet(&acc);
-  const dd_real lnpD = ddr_sloppier_add(ddr_sloppier_add(ddr_make(log(Ssum), 0.), vobsD), cnD);
-  return MINV(0., lnpD.x[0] + lnpD.x[1]);
+  const ddu_real lnpD = ddu_add(ddu_add(ddu_make(log(Ssum), 0.), vobsD), cnD);
+  return MINV(0., ddu_to_double(lnpD));
 }
 
 static void NetDestroy(Net* net) {
