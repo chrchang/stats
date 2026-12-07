@@ -83,6 +83,9 @@ double BinomMass(double k, double n, double p, uint32_t logp) {
 // continued-fraction-coefficient calculations, and everything else here is
 // tuned to that level of relative error.
 double PbinomApprox(double obs_k, double n, td_real p_tdr, int32_t complement, int32_t midp, uint32_t logp) {
+  if (obs_k != obs_k) {
+    return obs_k;
+  }
   if ((obs_k < 0) || ((obs_k >= n) && ((!midp) || (obs_k > n)))) {
     if ((obs_k < 0) == complement) {
       return logp? 0.0 : 1.0;
@@ -102,7 +105,7 @@ double PbinomApprox(double obs_k, double n, td_real p_tdr, int32_t complement, i
   if ((n > 512) && in_middle) {
     const dd_real a_ddr = ddr_add2d(obs_k, 1);
     const dd_real b_ddr = ddr_add2d(n, -obs_k);
-    dd_real ay_minus_bx_ddr = ddr_sub(ddr_mul(q_ddr, a_ddr), ddr_mul(p_ddr, b_ddr));
+    dd_real ay_minus_bx_ddr = ddr_add(ddr_k_minus_np(ddr_maked(obs_k), ddr_maked(n), p_ddr), q_ddr);
     double aa = a_ddr.x[0];
     double bb = b_ddr.x[0];
     uint32_t inv = !complement;
@@ -222,8 +225,13 @@ double PbinomApprox(double obs_k, double n, td_real p_tdr, int32_t complement, i
         break;
       }
     }
-    const double pval = (left_sum - 0.5 * midp) / (left_sum + right_sum);
-    return logp? log(pval) : pval;
+    const double denom = left_sum + right_sum;
+    const double pval = (left_sum - 0.5 * midp) / denom;
+    if ((!logp) || (pval < 0.5)) {
+      return logp? log(pval) : pval;
+    }
+    // log(pval) has no relative accuracy left when pval is close to 1.
+    return log1p(-(right_sum + 0.5 * midp) / denom);
   }
   const dd_real starting_lnprob_ddr = binom_ln_prob_loader(ddr_maked(k), ddr_maked(n), p_ddr, q_ddr);
   // left_sum is the sum of < 2^52 terms, each of which is <= 1, so if
@@ -260,6 +268,9 @@ double PbinomApprox(double obs_k, double n, td_real p_tdr, int32_t complement, i
 // See PbinomApprox() above for the faster variant of this function which
 // doesn't try to get the last few bits right.
 double Pbinom(double obs_k, double n, td_real p_tdr, int32_t complement, uint32_t logp) {
+  if (obs_k != obs_k) {
+    return obs_k;
+  }
   if ((obs_k < 0) || (obs_k >= n)) {
     if ((obs_k < 0) == complement) {
       return logp? 0.0 : 1.0;
@@ -280,7 +291,7 @@ double Pbinom(double obs_k, double n, td_real p_tdr, int32_t complement, uint32_
   if ((n > 131072) && in_middle) {
     dd_real a_ddr = ddr_add2d(obs_k, 1);
     dd_real b_ddr = ddr_add2d(n, -obs_k);
-    dd_real ay_minus_bx_ddr = ddr_sub(ddr_mul(q_ddr, a_ddr), ddr_mul(p_ddr, b_ddr));
+    dd_real ay_minus_bx_ddr = ddr_add(ddr_k_minus_np(ddr_maked(obs_k), ddr_maked(n), p_ddr), q_ddr);
     uint32_t inv = !complement;
     if (ay_minus_bx_ddr.x[0] < 0.0) {
       swap_ddr(&a_ddr, &b_ddr);
@@ -536,7 +547,7 @@ double Pbinom(double obs_k, double n, td_real p_tdr, int32_t complement, uint32_
   return ddr_exp(ln_prob_ddr).x[0];
 }
 
-// Returns smallest nonnegative k for which cdf(k) >= targetp.
+// QbinomLower() returns smallest nonnegative k for which cdf(k) >= targetp.
 // Assumes 0 <= n < 2^52, and should achieve targetp relative error < 2^{-54}.
 // The goal is to support a higher-level qbinom() function where e.g.
 //   qbinom(fractions.Fraction(1, 9), 2, fractions.Fraction(2, 3))
@@ -548,10 +559,13 @@ double Pbinom(double obs_k, double n, td_real p_tdr, int32_t complement, uint32_
 // of targetp_or_lnp_ddr, for the goal described above, before calling
 // Qbinom().
 //
-// Possible todo: (except possibly on some very large cases) start with faster
-// lower-accuracy interval-math calculation, and fall back on reliable
-// high-accuracy calculation only when needed.
-int64_t Qbinom(dd_real targetp_or_lnp_ddr, int64_t n, td_real succp_tdr, uint32_t log_target) {
+// Speed (Dec 2026): the near-mode slowness that motivated an
+// interval-arithmetic first pass turned out to come from the continued
+// fraction (replaced by basym() there), td_real log-pmf for n >= 2^39
+// (replaced by Loader's form), and the deliberately low initial guess (now
+// Cornish-Fisher with a capped offset).  Cost is now ~2-7 us for all n and
+// targets; a lower-accuracy first pass could still save ~1-2 us if needed.
+static int64_t QbinomLower(dd_real targetp_or_lnp_ddr, int64_t n, td_real succp_tdr, uint32_t log_target) {
   if (ddr_is_zero(targetp_or_lnp_ddr) || tdr_is_zero(succp_tdr) || (n == 0)) {
     return 0;
   }
@@ -580,15 +594,16 @@ int64_t Qbinom(dd_real targetp_or_lnp_ddr, int64_t n, td_real succp_tdr, uint32_
       log_target = 0;
     }
   }
-  const uint32_t use_tdr = (n >= (1LL << 39));
-  td_real logp_tdr;
-  td_real logq_tdr;
-  if (!use_tdr) {
-    logp_tdr = tdr_make_dd(ddr_log(succp_ddr));
-    logq_tdr = tdr_make_dd(ddr_log(failp_ddr));
-  } else {
-    logp_tdr = tdr_log(tdr_make_dd(succp_ddr));
-    logq_tdr = tdr_log(tdr_make_dd(failp_ddr));
+  // For n >= 2^39, the direct k log p + (n-k) log q + log(n!) - ... form
+  // would need td_real arithmetic to survive its cancellation; Loader's
+  // bd0/stirlerr form has O(z^2)-sized terms and is accurate to ~90 bits in
+  // dd_real, and costs ~1 us instead of ~15 us.
+  const uint32_t use_loader = (n >= (1LL << 39));
+  dd_real logp_ddr;
+  dd_real logq_ddr;
+  if (!use_loader) {
+    logp_ddr = ddr_log(succp_ddr);
+    logq_ddr = ddr_log(failp_ddr);
   }
   const double zscore = QuantileToZscoreD(targetp_or_lnp_ddr.x[0], log_target);
   // Use Central Limit Theorem for initial guess.
@@ -597,11 +612,21 @@ int64_t Qbinom(dd_real targetp_or_lnp_ddr, int64_t n, td_real succp_tdr, uint32_
   //         z * sqrt(npq) + np - 0.5 = k
   // We'd much rather undershoot than overshoot, especially when pq is small,
   // so we throw in an extra -0.25 * (np)^{1/4}.
-  // todo: check if R's use of Cornish-Fisher expansion is more effective.
+  // When npq is large, the Cornish-Fisher skewness term makes the guess good
+  // to about +/-1, so the offset is capped at 2: each step it saves costs
+  // ~7 ns, and the uncapped offset is ~1200 steps at n = 2^50.  (Overshoot is
+  // handled by the downward search below.)
   const double n_d = n;
   const double np = n_d * succp_ddr.x[0];
-  const double sqrt_npq = sqrt(np * failp_ddr.x[0]);
-  double k = zscore * sqrt_npq + np - 0.25 * sqrt(sqrt(np));
+  const double npq = np * failp_ddr.x[0];
+  const double sqrt_npq = sqrt(npq);
+  double k;
+  if ((npq >= 4096.0) && (zscore * zscore <= sqrt_npq)) {
+    const double skew_term = (zscore * zscore - 1) * (failp_ddr.x[0] - succp_ddr.x[0]) * (1.0 / 6);
+    k = zscore * sqrt_npq + skew_term + np - 0.5 - MINV(2.0, 0.25 * sqrt(sqrt(np)));
+  } else {
+    k = zscore * sqrt_npq + np - 0.25 * sqrt(sqrt(np));
+  }
   // Tried refining this with Camp-Paulson approximation, that doesn't seem to
   // help.
   if (k < 0) {
@@ -624,20 +649,14 @@ int64_t Qbinom(dd_real targetp_or_lnp_ddr, int64_t n, td_real succp_tdr, uint32_
     double nmk;
     while (1) {
       nmk = n_d - k;
-      if (!use_tdr) {
-        cur_lnprob_ddr = ddr_muld(ddr_make_td(logq_tdr), nmk);
+      if (!use_loader) {
+        cur_lnprob_ddr = ddr_muld(logq_ddr, nmk);
         if (k > 0) {
-          cur_lnprob_ddr = ddr_sub(ddr_sort_and_add3(ddr_muld(ddr_make_td(logp_tdr), k), cur_lnprob_ddr, ddr_lfact(n_d)),
+          cur_lnprob_ddr = ddr_sub(ddr_sort_and_add3(ddr_muld(logp_ddr, k), cur_lnprob_ddr, ddr_lfact(n_d)),
                                    ddr_add_lfacts(k, nmk));
         }
       } else {
-        const td_real nmk_logq_tdr = tdr_muld(logq_tdr, nmk);
-        if (k == 0) {
-          cur_lnprob_ddr = ddr_make_td(nmk_logq_tdr);
-        } else {
-          cur_lnprob_ddr = ddr_make_td(tdr_sub(tdr_sort_and_add3(tdr_muld(logp_tdr, k), nmk_logq_tdr, tdr_lfact(n_d)),
-                                               tdr_add_lfacts(k, nmk)));
-        }
+        cur_lnprob_ddr = binom_ln_prob_loader(ddr_maked(k), ddr_maked(n_d), succp_ddr, failp_ddr);
       }
       diff_ddr = ddr_sub(cur_lnprob_ddr, target_lnp_ddr);
       if (diff_ddr.x[0] >= 0.0) {
@@ -683,8 +702,33 @@ int64_t Qbinom(dd_real targetp_or_lnp_ddr, int64_t n, td_real succp_tdr, uint32_
     // Express current likelihood as a fraction of targetp.
     dd_real tailenter_lik_ddr = ddr_exp(diff_ddr);
     dd_real tailsum_ddr;
-    // Use Pbinom benchmark result for now, could tune this separately later.
-    if ((n > 131072) && (k >= 2048)) {
+    // d := (k+1)q - (n-k)p.  Direct summation needs ~npq/|d| terms (capped
+    // at ~sqrt(npq)), so it wins whenever npq < ~2^13.  Above that, near the
+    // mode (|d| <= 0.03 * min(k+1, n-k), as in ibeta_largeab()) basym() costs
+    // ~4-6 us, while the continued fraction needs O(n^{1/3})-ish iterations
+    // (60 ms at n = 2^50) and summation O(sqrt(npq)).  The continued fraction
+    // is only kept for large npq far from the mode, where it converges
+    // quickly.  Thresholds measured on an M2 Pro, Dec 2026.
+    uint32_t use_basym = 0;
+    uint32_t use_bfrac = 0;
+    dd_real d_ddr;
+    if ((k >= 2048) && (nmk >= 2048) && (npq >= 8192.0)) {
+      d_ddr = ddr_add(ddr_k_minus_np(ddr_maked(k), ddr_maked(n_d), succp_ddr), failp_ddr);
+      const double abs_d = fabs(d_ddr.x[0]);
+      use_basym = (abs_d <= MINV(k + 1, nmk) * 0.03) && (abs_d * 32 <= npq);
+      use_bfrac = (!use_basym) && (n > 131072);
+    }
+    if (use_basym) {
+      dd_real cdf_ln_ddr;
+      if (d_ddr.x[0] < 0.0) {
+        // basym() returns log(cdf(k)) directly.
+        cdf_ln_ddr = basym(ddr_maked(nmk), ddr_maked(k + 1), ddr_negate(d_ddr));
+      } else {
+        // basym() returns log(1 - cdf(k)).
+        cdf_ln_ddr = ddr_log1p(ddr_negate(ddr_exp(basym(ddr_maked(k + 1), ddr_maked(nmk), d_ddr))));
+      }
+      tailsum_ddr = ddr_exp(ddr_sub(cdf_ln_ddr, target_lnp_ddr));
+    } else if (use_bfrac) {
       tailsum_ddr = ddr_mul(tailenter_lik_ddr, binom_ltail_lik_bfrac_ddr(k, n, succp_ddr, failp_ddr));
     } else {
       tailsum_ddr = binom_ltail_lik_simple_ddr(k, nmk, tailenter_lik_ddr, qdp_ddr, 1.0 / (1 << 14));
@@ -702,8 +746,8 @@ int64_t Qbinom(dd_real targetp_or_lnp_ddr, int64_t n, td_real succp_tdr, uint32_
       break;
     } else {
       // On entry, lik_ddr and tailsum_ddr should always have relative error <
-      // 2^{-56} (due to the current use_tdr_for_binom_lnprob() threshold of
-      // 2^36); in practice the relative error is likely to be < 2^66.
+      // 2^{-56} (direct dd_real log-pmf below n = 2^39, Loader's form above);
+      // in practice the relative error is likely to be < 2^{-66}.
       //
       // If tailsum_ddr is very close to 1, there can be significant
       // cancellation in the computation of overshoot_ddr, but it won't matter;
@@ -718,12 +762,14 @@ int64_t Qbinom(dd_real targetp_or_lnp_ddr, int64_t n, td_real succp_tdr, uint32_
       assert(tailsub_eps_ddr.x[0] < 0.0625);
       const dd_real overshoot_ddr = ddr_subd(tailsum_ddr, 1.0);
       const dd_real overshoot_minus_eps_ddr = ddr_sub(overshoot_ddr, tailsub_eps_ddr);
+      // Invariant: on loop exit, tailsub_ddr = (cdf(k_orig) - cdf(k)) /
+      // targetp, i.e. pmf(k_orig) is subtracted before pmf(k_orig - 1).
       dd_real tailsub_ddr = ddr_maked(0.0);
       do {
+        tailsub_ddr = ddr_add(tailsub_ddr, lik_ddr);
         nmk += 1;
         lik_ddr = ddr_mul(lik_ddr, ddr_divd(ddr_muld(qdp_ddr, k), nmk));
         k -= 1;
-        tailsub_ddr = ddr_add(tailsub_ddr, lik_ddr);
       } while (ddr_leq(tailsub_ddr, overshoot_minus_eps_ddr));
       if (ddr_gt(tailsub_ddr, ddr_add(overshoot_ddr, tailsub_eps_ddr))) {
         // Whew, we're far enough from the boundary.
@@ -734,6 +780,53 @@ int64_t Qbinom(dd_real targetp_or_lnp_ddr, int64_t n, td_real succp_tdr, uint32_
     }
   }
   return inv? (n - S_CAST(int64_t, k)) : S_CAST(int64_t, k);
+}
+
+int64_t Qbinom(dd_real targetp_or_lnp_ddr, int64_t n, td_real succp_tdr, uint32_t log_target, uint32_t upper_tail) {
+  // Degenerate distributions first, so that results stay "smallest k with
+  // cdf(k) >= p" (resp. P(X > k) <= p); e.g. succp = 0 gives 0 even for p = 1.
+  if ((n == 0) || tdr_is_zero(succp_tdr)) {
+    return 0;
+  }
+  if (tdr_is(succp_tdr, 1)) {
+    if (upper_tail) {
+      return (log_target? (targetp_or_lnp_ddr.x[0] >= 0.0) : (!ddr_ltd(targetp_or_lnp_ddr, 1.0)))? 0 : n;
+    }
+    return (log_target? (targetp_or_lnp_ddr.x[0] == -INFINITY_D) : (targetp_or_lnp_ddr.x[0] <= 0.0))? 0 : n;
+  }
+  // Boundary targets: the lower-tail answer for p >= 1 is n and for p <= 0 is
+  // 0; the upper tail is the reverse.  Handled here since e.g. 1 - p would
+  // otherwise turn p = 1 into a tiny-tail query.
+  // (Compare the full dd_real: a nudged 1 - 2^{-54} has x[0] == 1.)
+  if (log_target? (targetp_or_lnp_ddr.x[0] >= 0.0) : (!ddr_ltd(targetp_or_lnp_ddr, 1.0))) {
+    return upper_tail? 0 : n;
+  }
+  if (log_target? (targetp_or_lnp_ddr.x[0] == -INFINITY_D) : (targetp_or_lnp_ddr.x[0] <= 0.0)) {
+    return upper_tail? n : 0;
+  }
+  if (!upper_tail) {
+    return QbinomLower(targetp_or_lnp_ddr, n, succp_tdr, log_target);
+  }
+  // Smallest k for which P(X > k) <= targetp.
+  const uint32_t big_target = log_target? (targetp_or_lnp_ddr.x[0] >= _ddr_log05.x[0]) : (targetp_or_lnp_ddr.x[0] >= 0.5);
+  if (big_target) {
+    // 1 - targetp < 0.5 is computed accurately here; ties go the right way
+    // since P(X > k) <= targetp <=> cdf(k) >= 1 - targetp.
+    if (log_target) {
+      targetp_or_lnp_ddr = ddr_negate(ddr_expm1(targetp_or_lnp_ddr));
+    } else {
+      targetp_or_lnp_ddr = ddr_negate(ddr_subd(targetp_or_lnp_ddr, 1.0));
+    }
+    return QbinomLower(targetp_or_lnp_ddr, n, succp_tdr, 0);
+  }
+  // Mirror: with Y := n - X, P(X > k) = cdf_Y(n - k - 1).  If j is the
+  // smallest value with cdf_Y(j) >= targetp (strictly greater, after the
+  // caller's upward half-ulp nudge), the answer is n - j.  This avoids forming
+  // 1 - targetp, which loses everything when targetp is tiny.  An exact tie
+  // cdf_Y(j) == targetp is resolved as if targetp had been nudged up, which
+  // is what QbinomHalfUlp() does.
+  const td_real failp_tdr = tdr_negate(tdr_addd(succp_tdr, -1.0));
+  return n - QbinomLower(targetp_or_lnp_ddr, n, failp_tdr, log_target);
 }
 
 // Assumes 0 <= obs_succ <= obs_tot < 2^52.

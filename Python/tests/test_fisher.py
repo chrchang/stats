@@ -247,5 +247,9 @@ def test_cond_odds_ratio():
     assert ci95[0] == pytest.approx(0.8102717994162574, rel=1e-6, abs=0)
     assert ci95[1] == pytest.approx(0.857026539321631, rel=1e-6, abs=0)
     # these must not enter infinite loop
+    with pytest.raises(RuntimeError):
+        exact_tests.cond_odds_ratio_ci(3, 4, 5, 6, low=math.nan)
+    with pytest.raises(RuntimeError):
+        exact_tests.cond_odds_ratio_ci(3, 4, 5, 6, high=math.nan)
     assert exact_tests.cond_odds_ratio(2**51 - 2, 1, 1, 2**51 - 1) == pytest.approx(3.036688e+30, rel=1e-6, abs=0)
     assert exact_tests.cond_odds_ratio(1, 2**51 - 2, 2**51 - 1, 1) == pytest.approx(3.293061e-31, rel=1e-6, abs=0)

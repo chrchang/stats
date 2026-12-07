@@ -3,7 +3,7 @@ import argparse
 import exact_tests
 import math
 import scipy
-import timeit
+from bench_util import sec_per_call
 """
 This collects benchmark results for exact_tests.phyper().
 """
@@ -39,13 +39,13 @@ def phyper_benchmark(ab: float, ac: float, z: float, pow2s: list[int], num_trial
             a = min_a
         elif a > min(cur_ab, cur_ac):
             a = min(cur_ab, cur_ac)
-        secs_noapprox = timeit.timeit(lambda: exact_tests.phyper(a, cur_ac, n - cur_ac, cur_ab, logp=logp), number=num_trials_per_pow2) / num_trials_per_pow2
-        secs_approx = timeit.timeit(lambda: exact_tests.phyper(a, cur_ac, n - cur_ac, cur_ab, approx=True, logp=logp), number=num_trials_per_pow2) / num_trials_per_pow2
+        secs_noapprox = sec_per_call(lambda: exact_tests.phyper(a, cur_ac, n - cur_ac, cur_ab, logp=logp), num_trials_per_pow2)
+        secs_approx = sec_per_call(lambda: exact_tests.phyper(a, cur_ac, n - cur_ac, cur_ab, approx=True, logp=logp), num_trials_per_pow2)
         if not omit_scipy:
             if not logp:
-                secs_scipy = timeit.timeit(lambda: scipy.stats.hypergeom.cdf(a, n, cur_ab, cur_ac), number=num_trials_per_pow2) / num_trials_per_pow2
+                secs_scipy = sec_per_call(lambda: scipy.stats.hypergeom.cdf(a, n, cur_ab, cur_ac), num_trials_per_pow2)
             else:
-                secs_scipy = timeit.timeit(lambda: scipy.stats.hypergeom.logcdf(a, n, cur_ab, cur_ac), number=num_trials_per_pow2) / num_trials_per_pow2
+                secs_scipy = sec_per_call(lambda: scipy.stats.hypergeom.logcdf(a, n, cur_ab, cur_ac), num_trials_per_pow2)
         print_str = f"n=(2^{pow2})-1: base={secs_noapprox:.3g}  approx={secs_approx:.3g}"
         if not omit_scipy:
             print_str += f"  scipy={secs_scipy:.3g}"
@@ -64,7 +64,7 @@ def parse_commandline_args():
     optionalarg.add_argument('-e', '--exps', type=str, default="5,20,35",
                              help="Test n=2**<these values> - 1.")
     optionalarg.add_argument('-n', '--number', type=int, default=10,
-                             help="Number of trials per power-of-2 tier.")
+                             help="Minimum number of timed calls per power-of-2 tier (fast calls are repeated more).")
     optionalarg.add_argument('-l', '--logp', action="store_true",
                              help="Test logp=True.")
     optionalarg.add_argument('-o', '--omit-scipy', action="store_true",

@@ -40,8 +40,21 @@ namespace plink2 {
 // x near 1, we never have significant cancellation.
 //
 // Some of the overflow-avoidance logic is derived from GPL-2 R code.
+dd_real ddr_k_minus_np(dd_real k_ddr, dd_real n_ddr, dd_real p_ddr) {
+  const dd_real p00_ddr = ddr_mul2d(n_ddr.x[0], p_ddr.x[0]);
+  dd_real d_ddr = ddr_add2d(k_ddr.x[0], -p00_ddr.x[0]);
+  d_ddr = ddr_subd(d_ddr, p00_ddr.x[1]);
+  d_ddr = ddr_addd(d_ddr, k_ddr.x[1]);
+  d_ddr = ddr_sub(d_ddr, ddr_mul2d(n_ddr.x[0], p_ddr.x[1]));
+  d_ddr = ddr_sub(d_ddr, ddr_mul2d(n_ddr.x[1], p_ddr.x[0]));
+  return d_ddr;
+}
+
 dd_real loader_bd0(dd_real x_ddr, dd_real np_ddr) {
-  const dd_real x_minus_np_ddr = ddr_sub(x_ddr, np_ddr);
+  return loader_bd0_d(x_ddr, np_ddr, ddr_sub(x_ddr, np_ddr));
+}
+
+dd_real loader_bd0_d(dd_real x_ddr, dd_real np_ddr, dd_real x_minus_np_ddr) {
   // x+np may overflow.
   const dd_real half_x_plus_np_ddr = ddr_add(ddr_mul_pwr2(x_ddr, 0.5), ddr_mul_pwr2(np_ddr, 0.5));
   if (fabs(x_minus_np_ddr.x[0]) >= 0.2 * half_x_plus_np_ddr.x[0]) {
@@ -91,8 +104,9 @@ void binom_ln_prob_loader_part1(dd_real k_ddr, dd_real nmk_ddr, dd_real n_ddr, d
 dd_real binom_ln_prob_loader_part2(dd_real k_ddr, dd_real nmk_ddr, dd_real n_ddr, dd_real p_ddr, dd_real q_ddr, dd_real stirlerr_ddr, dd_real half_lf_ddr) {
   dd_real ddrs[3];
   ddrs[0] = stirlerr_ddr;
-  ddrs[1] = ddr_negate(loader_bd0(k_ddr, ddr_mul(n_ddr, p_ddr)));
-  ddrs[2] = ddr_negate(loader_bd0(nmk_ddr, ddr_mul(n_ddr, q_ddr)));
+  const dd_real k_minus_np_ddr = ddr_k_minus_np(k_ddr, n_ddr, p_ddr);
+  ddrs[1] = ddr_negate(loader_bd0_d(k_ddr, ddr_mul(n_ddr, p_ddr), k_minus_np_ddr));
+  ddrs[2] = ddr_negate(loader_bd0_d(nmk_ddr, ddr_mul(n_ddr, q_ddr), ddr_negate(k_minus_np_ddr)));
   const dd_real lc_ddr = ddr_sort_and_add(3, ddrs);
   return ddr_sub(lc_ddr, half_lf_ddr);
 }
@@ -101,12 +115,16 @@ dd_real binom_ln_prob_loader(dd_real k_ddr, dd_real n_ddr, dd_real p_ddr, dd_rea
   // Assumes k <= n are nonnegative integers where ddr_sub(n_ddr, k_ddr)
   // does not incur any error in representing n-k.
   // Assumes 0 < p,q < 1, p+q=1; one of them may be denormal.
+  // ddr_log(1 - x) only has ~2^{-106} absolute accuracy, so use log1p(-x)
+  // when x is the smaller of p and q.
   if (ddr_is_zero(k_ddr)) {
-    return ddr_mul(ddr_log_extdomain_maybehalf(q_ddr), n_ddr);
+    const dd_real ln_q_ddr = (p_ddr.x[0] < 0.25)? ddr_log1p(ddr_negate(p_ddr)) : ddr_log_extdomain_maybehalf(q_ddr);
+    return ddr_mul(ln_q_ddr, n_ddr);
   }
   const dd_real nmk_ddr = ddr_sub(n_ddr, k_ddr);
   if (ddr_is_zero(nmk_ddr)) {
-    return ddr_mul(ddr_log_extdomain_maybehalf(p_ddr), n_ddr);
+    const dd_real ln_p_ddr = (q_ddr.x[0] < 0.25)? ddr_log1p(ddr_negate(q_ddr)) : ddr_log_extdomain_maybehalf(p_ddr);
+    return ddr_mul(ln_p_ddr, n_ddr);
   }
   dd_real stirlerr_ddr;
   dd_real half_lf_ddr;
@@ -239,9 +257,14 @@ dd_real ibeta_power_terms_d_ln(double aa, double bb, dd_real p_ddr, dd_real q_dd
     ddr_accurate_div(ddr_sub(aq_minus_bp_ddr,
                              ddr_muld(p_ddr, gh)),
                      bgh_ddr);
+  // 1 + l1 = p(c+gh)/(a+gh) and 1 + l2 = q(c+gh)/(b+gh) exactly; use these
+  // directly when l1 or l2 is not small, since log1p(l) loses everything as
+  // l approaches -1.
+  const dd_real log1p_l1_ddr = (l1_ddr.x[0] > -0.5)? ddr_log1p(l1_ddr) : ddr_add(ddr_log_extdomain(p_ddr), ddr_log(ddr_accurate_div(cgh_ddr, agh_ddr)));
+  const dd_real log1p_l2_ddr = (l2_ddr.x[0] > -0.5)? ddr_log1p(l2_ddr) : ddr_add(ddr_log_extdomain(q_ddr), ddr_log(ddr_accurate_div(cgh_ddr, bgh_ddr)));
   return ddr_sort_and_add3(result_ddr,
-                           ddr_muld(ddr_log1p(l1_ddr), aa),
-                           ddr_muld(ddr_log1p(l2_ddr), bb));
+                           ddr_muld(log1p_l1_ddr, aa),
+                           ddr_muld(log1p_l2_ddr, bb));
 }
 
 double ibeta_continued_fraction_recip_d(double aa, double bb, double xx, double yy, dd_real ay_minus_bx_ddr, uint32_t inv, uint32_t midp_complement) {
@@ -312,8 +335,10 @@ double ibeta_continued_fraction_recip_d(double aa, double bb, double xx, double 
   }
 }
 
-/*
-double erfcx(double x) {
+// erfcx(a) for a >= 0, before the final rounding: the result is
+// q + (*resid_ptr) * (*scale_ptr).  (Kept unrounded, its error is limited by
+// the polynomial, rather than ~1.5 ULP after rounding.)
+static double erfcx_nonneg_unrounded(double a, double* resid_ptr, double* scale_ptr) {
   // e^(x^2) * erfc(x).
   //
   // This is based on Norbert Juffa's implementation from
@@ -334,8 +359,6 @@ double erfcx(double x) {
   // make sense for an application where erfcx() was the primary compute
   // bottleneck, but it's only secondary for BASYM so I doubt it's worth the
   // i-cache hit.
-
-  const double a = fabs(x);  // no need to preserve NaN type
 
   // Compute q = (a-4)/(a+4) accurately.  [0, \inf) -> [-1, 1].
   // (This looks awkward, but compare to
@@ -383,17 +406,24 @@ double erfcx(double x) {
                                    8.9820305531190140e-10);
 
   // Divide (1+p) by (1+2*a) -> exp(a*a)*erfc(a)
-  double result;
-  {
-    const double d = a + 0.5;
-    // Juffa separated out a (1.0 / d) reciprocal operation, but I don't think
-    // that's relevant to the target x86/ARM platforms?
-    const double half_recip_d = 0.5 / d;
-    q = fma(p, half_recip_d, half_recip_d);  // q = (p+1)/(1+2*a)
-    const double t = 2 * q;
-    const double e = (p - q) + fma(t, -a, 1.0);  // residual: (p+1)-q*(1+2*a)
-    result = fma(e, half_recip_d, q);
-  }
+  // Juffa separated out a (1.0 / d) reciprocal operation, but I don't think
+  // that's relevant to the target x86/ARM platforms?
+  const double d = a + 0.5;
+  const double half_recip_d = 0.5 / d;
+  q = fma(p, half_recip_d, half_recip_d);  // q = (p+1)/(1+2*a)
+  const double t = 2 * q;
+  const double e = (p - q) + fma(t, -a, 1.0);  // residual: (p+1)-q*(1+2*a)
+  *resid_ptr = e;
+  *scale_ptr = half_recip_d;
+  return q;
+}
+
+double erfcx(double x) {
+  // e^(x^2) * erfc(x).
+  double resid;
+  double scale;
+  const double q = erfcx_nonneg_unrounded(fabs(x), &resid, &scale);  // no need to preserve NaN type
+  double result = fma(resid, scale, q);
   // Handle negative arguments: erfcx(x) = 2*exp(x*x) - erfcx(|x|)
   if (x < 0.0) {
     const double s = x * x;
@@ -408,7 +438,15 @@ double erfcx(double x) {
   }
   return result;
 }
-*/
+
+dd_real erfcx_approx_ddr(double x) {
+  double resid;
+  double scale;
+  const double q = erfcx_nonneg_unrounded(x, &resid, &scale);
+  double e;
+  const double s = qd_quick_two_sum(q, resid * scale, &e);
+  return ddr_make(s, e);
+}
 
 dd_real erfcx_ddr(dd_real x_ddr) {
   // e^(x^2) * erfc(x).
@@ -582,6 +620,128 @@ dd_real ddr_logcf_d2(dd_real x_ddr, double i, double eps) {
   return ddr_accurate_div(a2_ddr, b2_ddr);
 }
 
+static const dd_real _ddr_recip_sqrtpi = {{0.5641895835477563, 7.66772980658294e-18}};
+static const dd_real _ddr_2_recip_sqrtpi = {{1.1283791670955126, 1.533545961316588e-17}};
+
+// 1/(2n+3) for n = 0..39, rounded to double-double.
+static const dd_real kErfcxRecipOdd[40] = {
+  {{0.3333333333333333, 1.850371707708594e-17}},  // 1/3
+  {{0.2, -1.1102230246251566e-17}},  // 1/5
+  {{0.14285714285714285, 7.93016446160826e-18}},  // 1/7
+  {{0.1111111111111111, 6.1679056923619804e-18}},  // 1/9
+  {{0.09090909090909091, -2.523234146875356e-18}},  // 1/11
+  {{0.07692307692307693, -4.270088556250602e-18}},  // 1/13
+  {{0.06666666666666667, 9.251858538542971e-19}},  // 1/15
+  {{0.058823529411764705, 8.163404592832033e-19}},  // 1/17
+  {{0.05263157894736842, 2.921639538487254e-18}},  // 1/19
+  {{0.047619047619047616, 2.64338815386942e-18}},  // 1/21
+  {{0.043478260869565216, 1.206764157201257e-18}},  // 1/23
+  {{0.04, -8.326672684688674e-19}},  // 1/25
+  {{0.037037037037037035, 2.05596856412066e-18}},  // 1/27
+  {{0.034482758620689655, 4.785444071660157e-19}},  // 1/29
+  {{0.03225806451612903, 8.953411488912552e-19}},  // 1/31
+  {{0.030303030303030304, -8.410780489584519e-19}},  // 1/33
+  {{0.02857142857142857, 8.921435019309293e-19}},  // 1/35
+  {{0.02702702702702703, -1.50030138462859e-18}},  // 1/37
+  {{0.02564102564102564, 8.896017825522087e-19}},  // 1/39
+  {{0.024390243902439025, -8.46206573647223e-19}},  // 1/41
+  {{0.023255813953488372, 3.2273925134452225e-19}},  // 1/43
+  {{0.022222222222222223, -8.480870326997723e-19}},  // 1/45
+  {{0.02127659574468085, 5.167261417803255e-19}},  // 1/47
+  {{0.02040816326530612, 1.6285159162231251e-18}},  // 1/49
+  {{0.0196078431372549, 2.7211348642773444e-19}},  // 1/51
+  {{0.018867924528301886, 7.20073895688486e-19}},  // 1/53
+  {{0.01818181818181818, 8.831319514063744e-19}},  // 1/55
+  {{0.017543859649122806, 9.73879846162418e-19}},  // 1/57
+  {{0.01694915254237288, 5.880418562633244e-20}},  // 1/59
+  {{0.01639344262295082, -8.531426931033477e-19}},  // 1/61
+  {{0.015873015873015872, 8.8112938462314e-19}},  // 1/63
+  {{0.015384615384615385, -8.540177112501205e-19}},  // 1/65
+  {{0.014925373134328358, 2.8480534680216236e-19}},  // 1/67
+  {{0.014492753623188406, -1.7598643959185e-19}},  // 1/69
+  {{0.014084507042253521, -3.17625425178852e-19}},  // 1/71
+  {{0.0136986301369863, 7.604267291953127e-19}},  // 1/73
+  {{0.013333333333333334, -8.557969148152249e-19}},  // 1/75
+  {{0.012987012987012988, -8.5609729983271e-19}},  // 1/77
+  {{0.012658227848101266, 1.9762672511128181e-19}},  // 1/79
+  {{0.012345679012345678, 6.853228547068867e-19}},  // 1/81
+};
+
+dd_real erfcx_hp_ddr(dd_real x_ddr, dd_real x2_ddr) {
+  // Accuracy target: ~2^{-80} relative (worst observed ~2^{-84}).  Callers'
+  // results inherit erfcx's relative error ~1:1 (measured amplification
+  // <= 1.03 in basym(), gasym() and HypergeomUniformLnTail()), so this leaves
+  // >10 bits of margin below their 2^{-67} target.
+  const double xd = x_ddr.x[0];
+  if (xd >= 0x1p43) {
+    // erfcx(x) = (1/(x sqrt(pi))) (1 - 1/(2x^2) + ...); the correction is
+    // below 2^{-87}.  (Also keeps 2x^2 below from overflowing.)
+    return ddr_accurate_div(_ddr_recip_sqrtpi, x_ddr);
+  }
+  const dd_real y_ddr = ddr_mul_pwr2(x2_ddr, 2.0);
+  if (xd < 2.25) {
+    // erf(x) = (2/sqrt(pi)) e^{-x^2} sum_{n>=0} (2x^2)^n x / (2n+1)!!
+    // All terms are positive; erfcx = e^{x^2} - (2/sqrt(pi)) * sum loses at
+    // most ~9 bits for x < 2.25.  Terms are accumulated in double-double
+    // until they drop below 2^{-44} of the sum (<= 30 terms), and the rest
+    // (<= ~16 more) in plain double, whose rounding errors are then below
+    // 2^{-95} of the sum.
+    dd_real term_ddr = x_ddr;
+    dd_real sum_ddr = x_ddr;
+    uint32_t n = 0;
+    for (; n != 40; ++n) {
+      term_ddr = ddr_mul(ddr_mul(term_ddr, y_ddr), kErfcxRecipOdd[n]);
+      sum_ddr = ddr_add(sum_ddr, term_ddr);
+      // <=, not <, so that x = 0 terminates.
+      if (term_ddr.x[0] <= sum_ddr.x[0] * k2m44) {
+        break;
+      }
+    }
+    const double y = y_ddr.x[0];
+    const double stop = sum_ddr.x[0] * (k2m64 * (1.0 / (1 << 28)));
+    double term = term_ddr.x[0];
+    double tail = 0.0;
+    for (double dn = 2.0 * n + 5; ; dn += 2) {
+      term = term * y / dn;
+      tail += term;
+      if (term <= stop) {
+        break;
+      }
+    }
+    sum_ddr = ddr_addd(sum_ddr, tail);
+    return ddr_sub(ddr_exp(x2_ddr), ddr_mul(_ddr_2_recip_sqrtpi, sum_ddr));
+  }
+  // Even contraction of the Laplace continued fraction:
+  //   sqrt(pi) erfcx(x) = 2x / f_0,  f_{k-1} = b_{k-1} - a_k / f_k,
+  //   b_k = 2x^2 + 4k + 1, a_k = (2k-1)(2k),
+  // evaluated backward from f_K = b_K.  An error in f_k is damped by the
+  // remaining steps the same way truncation is, so the deep steps k > M run
+  // in plain double and only the last M (2-20) in double-double.  K and M
+  // were fitted to reach ~2^{-83} (e.g. K = 39, M = 8 at x = 2.6; K = 5,
+  // M = 2 at x = 18), then padded.
+  const double y = y_ddr.x[0];
+  const double rx = 1.0 / xd;
+  const int32_t term_ct = S_CAST(int32_t, ceil(210.0 * rx * rx + 24.0 * rx + 4.0));
+  const int32_t dd_term_ct = MINV(S_CAST(int32_t, ceil(40.0 * rx * rx + 2.5)), term_ct);
+  double f = y + (4.0 * term_ct + 1);
+  for (int32_t k = term_ct; k > dd_term_ct; --k) {
+    const double dk = k;
+    f = (y + (4 * dk - 3)) - ((2 * dk - 1) * (2 * dk)) / f;
+  }
+  dd_real f_ddr = ddr_maked(f);
+  for (int32_t k = dd_term_ct; k; --k) {
+    const double dk = k;
+    const double ak = (2 * dk - 1) * (2 * dk);
+    // a_k / f_k to ~2^{-104}: quotient, then one correction from the
+    // residual a_k - q0 f_k.
+    const double q0 = ak / f_ddr.x[0];
+    const dd_real resid_ddr = ddr_sub(ddr_maked(ak), ddr_muld(f_ddr, q0));
+    const double q1 = resid_ddr.x[0] / f_ddr.x[0];
+    f_ddr = ddr_sub(ddr_addd(y_ddr, 4 * dk - 3), ddr_add2d(q0, q1));
+  }
+  return ddr_mul(_ddr_recip_sqrtpi, ddr_accurate_div(ddr_mul_pwr2(x_ddr, 2.0), f_ddr));
+}
+
 static const dd_real _ddr_2_3rds = {{6.6666666666666662966e-01, 3.7007434154171882626e-17}};
 static const dd_real _ddr_sqrt2 = {{1.4142135623730951, -9.667293313452913e-17}};
 
@@ -617,6 +777,29 @@ dd_real ddr_log1pmx(dd_real x_ddr) {
                  ddr_sub(ddr_mul(ddr_mul_pwr2(y_ddr, 2),
                                  ddr_logcf_d2(y_ddr, 3, tol_logcf)),
                          x_ddr));
+}
+
+dd_real ddr_log1pmx_hp(dd_real x_ddr) {
+  if (fabs(x_ddr.x[0]) > 0.5) {
+    return ddr_sub(ddr_log1p(x_ddr), x_ddr);
+  }
+  // log(1+x) - x = -x*u + 2 sum_{j>=1} u^{2j+1}/(2j+1), u = x/(2+x).
+  // For x < 0 both parts are negative; for x > 0 the series part is at most
+  // ~u/3 <= 1/9 of |x*u|, so there is little cancellation either way.
+  // |u| <= 1/3, so at most ~33 terms.
+  const dd_real u_ddr = ddr_accurate_div(x_ddr, ddr_addd(x_ddr, 2.0));
+  const dd_real u2_ddr = ddr_sqr(u_ddr);
+  dd_real upow_ddr = u_ddr;
+  dd_real sum_ddr = ddr_maked(0.0);
+  for (double dj = 3; ; dj += 2) {
+    upow_ddr = ddr_mul(upow_ddr, u2_ddr);
+    const dd_real term_ddr = ddr_divd(upow_ddr, dj);
+    sum_ddr = ddr_add(sum_ddr, term_ddr);
+    if (fabs(term_ddr.x[0]) <= fabs(sum_ddr.x[0]) * k2m64 * k2m44) {
+      break;
+    }
+  }
+  return ddr_sub(ddr_mul_pwr2(sum_ddr, 2.0), ddr_mul(x_ddr, u_ddr));
 }
 
 // This term is relatively insignificant, could calculate to lower precision
@@ -838,8 +1021,8 @@ dd_real basym(dd_real a_ddr, dd_real b_ddr, dd_real lambda_ddr) {
   dd_real c_ddr[kBasymIter + 1];
   dd_real d_ddr[kBasymIter + 1];
 
-  const dd_real t_ddr = ddr_add(ddr_mul(ddr_log1pmx(ddr_negate(ddr_accurate_div(lambda_ddr, a_ddr))), a_ddr),
-                                ddr_mul(ddr_log1pmx(ddr_accurate_div(lambda_ddr, b_ddr)), b_ddr));
+  const dd_real t_ddr = ddr_add(ddr_mul(ddr_log1pmx_hp(ddr_negate(ddr_accurate_div(lambda_ddr, a_ddr))), a_ddr),
+                                ddr_mul(ddr_log1pmx_hp(ddr_accurate_div(lambda_ddr, b_ddr)), b_ddr));
 
   const dd_real f_ddr = ddr_negate(t_ddr);
 
@@ -866,7 +1049,7 @@ dd_real basym(dd_real a_ddr, dd_real b_ddr, dd_real lambda_ddr) {
   d_ddr[0] = ddr_mul_pwr2(a0_ddr[0], 0.5);
   c_ddr[0] = ddr_negate(d_ddr[0]);
   // this is the other potential leading term
-  dd_real j0w_ddr = ddr_mul(_ddr_half_e0_recip, erfcx_ddr(z0_ddr));
+  dd_real j0w_ddr = ddr_mul(_ddr_half_e0_recip, erfcx_hp_ddr(z0_ddr, f_ddr));
   dd_real j1w_ddr = ddr_mul(e1_ddr, w0_ddr);
   dd_real sum_ddr = ddr_add(ddr_mul(d_ddr[0], j1w_ddr), j0w_ddr);
 
@@ -915,8 +1098,13 @@ dd_real basym(dd_real a_ddr, dd_real b_ddr, dd_real lambda_ddr) {
     const dd_real t1_ddr = ddr_mul(d_ddr[n], j1w_ddr);
     sum_ddr = ddr_add(sum_ddr, ddr_add(t0_ddr, t1_ddr));
 
-    // erfcx limited to ~18-digit precision
-    const double eps = k2m60;
+    // The remainder after this test is far below eps: each iteration adds
+    // a factor of ~w0^2 = 1/((1+h) abmin), and ibeta_largeab() is only
+    // called with abmin >= 2049.  Over 3.4M random in-domain cases, the
+    // truncation error was <= 2^{-82.7} (>= 12.7 bits below eps; worst at
+    // small abmin); total error vs. 60-digit references <= 2^{-82.9}.
+    // Recheck if the abmin threshold is lowered.
+    const double eps = k2m60 * (1.0 / 1024);
     if (fabs(t0_ddr.x[0]) + fabs(t1_ddr.x[0]) <= eps * sum_ddr.x[0]) {
       break;
     }
@@ -938,7 +1126,7 @@ dd_real gasym(dd_real a_ddr, dd_real lambda_ddr) {
   dd_real d_ddr[kBasymIter + 1];
 
   const dd_real lambda_minus_a_ddr = ddr_sub(lambda_ddr, a_ddr);
-  dd_real t_ddr = ddr_mul(ddr_log1pmx(ddr_accurate_div(lambda_minus_a_ddr, a_ddr)), a_ddr);
+  dd_real t_ddr = ddr_mul(ddr_log1pmx_hp(ddr_accurate_div(lambda_minus_a_ddr, a_ddr)), a_ddr);
   if (t_ddr.x[0] > 0.0) {
     t_ddr = ddr_maked(0.0);
   }
@@ -952,7 +1140,7 @@ dd_real gasym(dd_real a_ddr, dd_real lambda_ddr) {
   a0_ddr[0] = ddr_muld(_ddr_2_3rds, r1);
   d_ddr[0] = ddr_mul_pwr2(a0_ddr[0], 0.5);
   c_ddr[0] = ddr_negate(d_ddr[0]);
-  dd_real j0w_ddr = ddr_mul(_ddr_half_e0_recip, erfcx_ddr(z0_ddr));
+  dd_real j0w_ddr = ddr_mul(_ddr_half_e0_recip, erfcx_hp_ddr(z0_ddr, f_ddr));
   dd_real j1w_ddr = ddr_mul(e1_ddr, w0_ddr);
   dd_real sum_ddr = ddr_add(ddr_mul(d_ddr[0], j1w_ddr), j0w_ddr);
 
@@ -991,8 +1179,11 @@ dd_real gasym(dd_real a_ddr, dd_real lambda_ddr) {
     const dd_real t1_ddr = ddr_mul(d_ddr[n], j1w_ddr);
     sum_ddr = ddr_add(sum_ddr, ddr_add(t0_ddr, t1_ddr));
 
-    // erfcx limited to ~18-digit precision
-    const double eps = k2m60;
+    // See the corresponding comment in basym().  Here w0^2 = 1/a: over 1.7M
+    // random cases with a >= 2048 and |lambda/a - 1| <= 0.03, truncation
+    // error was <= 2^{-82.7} (<= 2^{-83.8} for a >= 5.5e4, the range
+    // pois.cc currently uses).
+    const double eps = k2m60 * (1.0 / 1024);
     if (fabs(t0_ddr.x[0]) + fabs(t1_ddr.x[0]) <= eps * sum_ddr.x[0]) {
       break;
     }

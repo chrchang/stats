@@ -323,6 +323,7 @@ NumericVector qbinom_cpp(NumericVector p, NumericVector size, NumericVector prob
       }
       if (p_float == 1) {
         results[ridx] = lower_tail? n_round : 0;
+        continue;
       }
     }
     if ((prob_float == 0) || (n_round == 0)) {
@@ -338,17 +339,7 @@ NumericVector qbinom_cpp(NumericVector p, NumericVector size, NumericVector prob
       stop("size values in [2^52, Inf) not currently supported");
     }
 
-    plink2::dd_real p_ddr = plink2::ddr_maked(p_float);
-    bool cur_log = log_p;
-    if (!lower_tail) {
-      if (log_p) {
-        p_ddr = plink2::ddr_negate(plink2::ddr_addd(plink2::ddr_exp(p_ddr), -1));
-        cur_log = false;
-      } else {
-        p_ddr = plink2::ddr_negate(plink2::ddr_add2d(p_float, -1));
-      }
-    }
-    results[ridx] = plink2::QbinomHalfUlp(p_ddr, static_cast<int64_t>(n_round), plink2::tdr_make1(prob_float), cur_log);
+    results[ridx] = plink2::QbinomHalfUlp(plink2::ddr_maked(p_float), static_cast<int64_t>(n_round), plink2::tdr_make1(prob_float), log_p, !lower_tail);
   }
   // Imitate FINISH_Math3 macro in R src/library/stats/src/distn.c .
   if (nans_produced) {
@@ -680,7 +671,21 @@ NumericVector phyper_cpp(NumericVector q, NumericVector m, NumericVector n, Nume
       continue;
     }
     if (total >= (1LL << 52)) {
-      stop("m+n values in [2^52, Inf) not currently supported");
+      if (total > plink2::k2p900) {
+        stop("m+n values in (2^900, Inf) not currently supported");
+      }
+      // total may have been rounded; check k <= m+n exactly.
+      double total_lo;
+      const double total_hi = plink2::qd_two_sum(ac_round, bd_round, &total_lo);
+      if ((ab_round == total_hi) && (total_lo < 0)) {
+        results[ridx] = R_NaN;
+        nans_produced = 1;
+        continue;
+      }
+      // PhyperHuge() handles q outside the support, with exact comparisons.
+      // (There's no separate approximate algorithm for these sizes.)
+      results[ridx] = plink2::PhyperHuge(floor(a_float + 1e-7), ac_round, plink2::ddr_maked(bd_round), ab_round, lower_tail, midp, log_p);
+      continue;
     }
     const double a_min = std::max(0.0, ab_round - bd_round);
     const double a_max = std::min(ab_round, ac_round);
@@ -806,17 +811,7 @@ NumericVector qhyper_cpp(NumericVector p, NumericVector m, NumericVector n, Nume
       stop("m+n values in [2^52, Inf) not currently supported");
     }
 
-    plink2::dd_real p_ddr = plink2::ddr_maked(p_float);
-    bool cur_log = log_p;
-    if (!lower_tail) {
-      if (log_p) {
-        p_ddr = plink2::ddr_negate(plink2::ddr_addd(plink2::ddr_exp(p_ddr), -1));
-        cur_log = false;
-      } else {
-        p_ddr = plink2::ddr_negate(plink2::ddr_add2d(p_float, -1));
-      }
-    }
-    results[ridx] = plink2::QhyperHalfUlp(p_ddr, static_cast<int64_t>(ac_round), static_cast<int64_t>(bd_round), static_cast<int64_t>(ab_round), cur_log);
+    results[ridx] = plink2::QhyperHalfUlp(plink2::ddr_maked(p_float), static_cast<int64_t>(ac_round), static_cast<int64_t>(bd_round), static_cast<int64_t>(ab_round), log_p, !lower_tail);
   }
 
   // Imitate FINISH_Math4 macro in R src/library/stats/src/distn.c .
@@ -862,18 +857,15 @@ double fisher23_test_pval(IntegerMatrix x, bool midp, bool log_p) {
   if (m11 + m12 + m13 + m21 + m22 + m23 >= (1LL << 31)) {
     stop("problem instance too large (2x3 table entries must sum to less than 2^31)");
   }
-  const double ln_pval = plink2::Fisher23LnP(m11, m12, m13, m21, m22, m23, midp);
-  if (log_p) {
-    return ln_pval;
-  }
-  return exp(ln_pval);
+  return plink2::Fisher23P(m11, m12, m13, m21, m22, m23, midp, log_p);
 }
 
-// When the caller wants a p-value rather than a log-p-value, we return
-// exp(ln_pval), which is zero whenever ln_pval < ln(2^{-1075}).  So we can let
+// When the caller wants a p-value rather than a log-p-value, the result is
+// zero whenever ln(p) < ln(2^{-1075}).  So we can let
 // the 2xk/3xk functions return early (with an upper bound on ln_pval) when they
 // can cheaply determine that the log-p-value is below a cutoff slightly
-// smaller than that; the result is unchanged.
+// smaller than that; the result is unchanged.  (ln_p_cutoff is always a
+// natural log.)
 static const double kLnPCutoffNonlog = -1075 * plink2::kLn2 - 1e-9;
 
 // Cancellation support for the 2xk/3xk searches: a wall-clock time limit,
@@ -926,7 +918,7 @@ static void fisher_check_init(double time_limit, FisherCheckState* statep) {
   statep->interrupted = false;
 }
 
-// Handles a NaN return from Fisher{2,3}xkLnPEx().  Returns true if the time
+// Handles a NaN return from Fisher{2,3}xkPEx().  Returns true if the time
 // limit was exceeded (the caller then returns NA_REAL, so fisher.test() can
 // report the error); otherwise raises an interrupt or error.
 static bool fisher_check_nan(const FisherCheckState& state) {
@@ -963,16 +955,13 @@ double fisher2xk_test_pval(IntegerMatrix x, bool midp, bool log_p, double time_l
   fisher_check_init(time_limit, &check_state);
   // 0 = no limit
   const uint64_t mem_limit_bytes = (mem_limit >= 1.8e19)? 0 : S_CAST(uint64_t, mem_limit);
-  const double ln_pval = plink2::Fisher2xkLnPEx(obs.data(), k, midp, log_p? -DBL_MAX : kLnPCutoffNonlog, mem_limit_bytes, fisher_check, &check_state);
-  if (ln_pval != ln_pval) {
+  const double pval = plink2::Fisher2xkPEx(obs.data(), k, midp, log_p, log_p? -DBL_MAX : kLnPCutoffNonlog, mem_limit_bytes, fisher_check, &check_state);
+  if (pval != pval) {
     if (fisher_check_nan(check_state)) {
       return NA_REAL;
     }
   }
-  if (log_p) {
-    return ln_pval;
-  }
-  return exp(ln_pval);
+  return pval;
 }
 
 //' @title Fisher rxc test log-p-value
@@ -1003,14 +992,10 @@ NumericVector fisher_rxc_test_pval(IntegerMatrix x, bool midp, bool log_p, doubl
   // 0 = no limit
   const uint64_t mem_limit_bytes = (mem_limit >= 1.8e19)? 0 : S_CAST(uint64_t, mem_limit);
   uint32_t status;
-  double ln_pval = plink2::FisherRxcLnPEx(obs.data(), row_ct, col_ct, midp, log_p? -DBL_MAX : kLnPCutoffNonlog, mem_limit_bytes, fisher_check, &check_state, &status);
+  const double pval = plink2::FisherRxcPEx(obs.data(), row_ct, col_ct, midp, log_p, log_p? -DBL_MAX : kLnPCutoffNonlog, mem_limit_bytes, fisher_check, &check_state, &status);
   NumericVector result(2);
   result[1] = status;
-  if (ln_pval != ln_pval) {
-    result[0] = NA_REAL;
-    return result;
-  }
-  result[0] = log_p? ln_pval : exp(ln_pval);
+  result[0] = (pval != pval)? NA_REAL : pval;
   return result;
 }
 
@@ -1038,16 +1023,13 @@ double fisher3xk_test_pval(IntegerMatrix x, bool midp, bool log_p, double time_l
   fisher_check_init(time_limit, &check_state);
   // 0 = no limit
   const uint64_t mem_limit_bytes = (mem_limit >= 1.8e19)? 0 : S_CAST(uint64_t, mem_limit);
-  const double ln_pval = plink2::Fisher3xkLnPEx(obs.data(), k, midp, log_p? -DBL_MAX : kLnPCutoffNonlog, mem_limit_bytes, fisher_check, &check_state);
-  if (ln_pval != ln_pval) {
+  const double pval = plink2::Fisher3xkPEx(obs.data(), k, midp, log_p, log_p? -DBL_MAX : kLnPCutoffNonlog, mem_limit_bytes, fisher_check, &check_state);
+  if (pval != pval) {
     if (fisher_check_nan(check_state)) {
       return NA_REAL;
     }
   }
-  if (log_p) {
-    return ln_pval;
-  }
-  return exp(ln_pval);
+  return pval;
 }
 
 //' @title Fisher 2x2 two-sided test p-value

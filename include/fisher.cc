@@ -19,6 +19,7 @@
 #include <math.h>
 
 #include "hypergeom_detail.h"
+#include "hypergeom_uniform.h"
 #include "nchypergeom_fisher.h"
 #include "plink2_float.h"
 #include "plink2_highprec.h"
@@ -27,6 +28,568 @@
 #ifdef __cplusplus
 namespace plink2 {
 #endif
+
+// ---- Uniform asymptotic expansion for large 2x2 tables ----
+//
+// The two-sided p-value is T_near + T_far, where T_near = P(X <= m11) is the
+// observed table's tail, and T_far is the tail beyond the far-side boundary
+// (the most central table on the other side of the mode that is no more
+// probable than the observed one).  Summation needs O(sigma) terms when the
+// observed table is within a few standard deviations of the mode (all
+// tables between it and the boundary are visited), and ~37/|t| terms per
+// tail otherwise.  Instead, Fisher22TwoSidedPUniform() evaluates each tail
+// in O(1) with the double-precision uniform expansion
+// (HypergeomUniformApproxTail(), relative error ~2^{-51}, as used by
+// PhyperApprox(); the last few bits don't matter for a p-value), and finds
+// the boundary with a few hypergeom_ln_prob_dbl() evaluations, resolving
+// near-ties exactly.
+//
+// When p is close to 1, log(p) = log1p(-(1 - p)) needs 1 - p (the mass of
+// the tables more probable than the observed one) to good relative
+// accuracy, which T_near + T_far can't provide; it's then computed directly,
+// by summing those tables when there are few of them, and otherwise from
+// the dd_real expansion (HypergeomUniformLnTail()).
+//
+// The dispatch compares predicted costs in ns (Apple M2 Pro, December 2026);
+// see the measurements in fisher22_uniform/README.md under Python/utils/.
+#ifndef FISHER22_SUM_STEP_NS
+// Fisher22TwoSidedP() plain-double summation, per predicted table.
+#  define FISHER22_SUM_STEP_NS 1.2
+#endif
+// Fisher22TwoSidedP()'s own far-side search (its far-from-mode branch), with
+// dd_real and td_real log-factorials respectively.
+#ifndef FISHER22_SUM_SEARCH_NS
+#  define FISHER22_SUM_SEARCH_NS 3000.0
+#endif
+#ifndef FISHER22_SUM_SEARCH_TDR_NS
+#  define FISHER22_SUM_SEARCH_TDR_NS 40000.0
+#endif
+#ifndef FISHER22_UNIFORM_SEARCH_NS
+#  define FISHER22_UNIFORM_SEARCH_NS 400.0
+#endif
+// Per-tail expansion cost, indexed by order; then with 4 and 6 centre-scheme
+// nodes.
+static const double kFisher22UniformNs[3] = {0, 220, 310};
+static const double kFisher22UniformCenter4Ns[3] = {0, 490, 780};
+static const double kFisher22UniformCenter6Ns = 1100.0;
+
+// When log(p) is requested and p > this, 1 - p is recomputed directly.
+static const double kFisher22RefineMinP = 0.875;
+// ...by dd_real summation (~16 ns per table) if there are at most this many
+// tables more probable than the observed one, and otherwise with the
+// dd_real expansion.  The latter costs ~4.5 us more than summing a few
+// tables at J = 2 (V >= 8.5e5) when both tails are past the centre-scheme
+// threshold, |w| >~ 1.25 * HypergeomUniformWCrit(2), and ~25 us with the
+// centre scheme; at J = 3, ~8 us and ~42 us.  (|w| is approximated by |z|
+// here.)
+static const double kFisher22RefineSumNs = 16.0;
+static const double kFisher22RefineJ2Ns = 4500.0;
+static const double kFisher22RefineJ2CenterNs = 25000.0;
+static const double kFisher22RefineJ3Ns = 8000.0;
+static const double kFisher22RefineJ3CenterNs = 42000.0;
+// Fixed cost of Fisher22RefineLnP() (P(observed) in dd_real, etc.).
+static const double kFisher22RefineFixedNs = 2500.0;
+static inline double Fisher22RefineMaxSumCt(double vv, double abs_z) {
+#ifdef FISHER22_REFINE_MAX_SUM_CT
+  // (For testing.)
+  return FISHER22_REFINE_MAX_SUM_CT;
+#else
+  double expansion_ns;
+  if (vv >= HYPERGEOM_UNIFORM_J2_MIN_V) {
+    expansion_ns = (abs_z >= 1.25 * HypergeomUniformWCrit(2))? kFisher22RefineJ2Ns : kFisher22RefineJ2CenterNs;
+  } else {
+    expansion_ns = (abs_z >= 1.25 * HypergeomUniformWCrit(3))? kFisher22RefineJ3Ns : kFisher22RefineJ3CenterNs;
+  }
+  return expansion_ns * (1.0 / kFisher22RefineSumNs);
+#endif
+}
+
+// log(tail_sum / (tail_sum + center_sum)), accurate when the p-value is
+// close to 1.
+static inline double Fisher22LnPFromSums(double tail_sum, double center_sum) {
+  if (center_sum < tail_sum) {
+    return log1p(-center_sum / (tail_sum + center_sum));
+  }
+  return log(tail_sum / (tail_sum + center_sum));
+}
+
+// Far tail from table (m11, m12, m21, m22) outward (decreasing m21), as
+// log(sum of probabilities), by dd_real summation.  Only used when the
+// expansion is not accurate for the far tail, which is then short.
+static dd_real Fisher22FarTailSum(double m11, double m12, double m21, double m22) {
+  const dd_real ln_first_ddr = hypergeom_ln_prob_d(m11, m12, m21, m22);
+  dd_real lik_ddr = ddr_maked(1.0);
+  dd_real sum_ddr = lik_ddr;
+  while (m21 > 0) {
+    m11 += 1;
+    m22 += 1;
+    lik_ddr = ddr_mul(lik_ddr, ddr_accurate_div(ddr_mul2d(m12, m21), ddr_mul2d(m11, m22)));
+    m12 -= 1;
+    m21 -= 1;
+    sum_ddr = ddr_add(sum_ddr, lik_ddr);
+    // Term ratios decrease outward; on this path the tail is short (or the
+    // ratio is at most 1 - 1/(10 sigma)), so the neglected remainder is
+    // below 2^{-100} relative.
+    if (lik_ddr.x[0] < sum_ddr.x[0] * k2m64 * k2m44) {
+      break;
+    }
+  }
+  return ddr_add(ln_first_ddr, ddr_log(sum_ddr));
+}
+
+// Shared state for the far-side boundary search.
+typedef struct Fisher22FarStruct {
+  int64_t obs_m11;
+  int64_t obs_m12;
+  int64_t obs_m21;
+  int64_t obs_m22;
+  double mx1;
+  double m2x;
+  double m12_minus_m21;
+  double obs_lnprob;  // hypergeom_ln_prob_dbl() of the observed table
+  td_real obs_lnprobv_tdr;  // filled in by HypergeomCompare() as needed
+} Fisher22Far;
+
+// Sign of pmf(far table with this m21) - pmf(observed table): exact.
+static intptr_t Fisher22FarCompare(Fisher22Far* fp, double m21) {
+  const double m11 = fp->mx1 - m21;
+  const double m12 = fp->m12_minus_m21 + m21;
+  const double m22 = fp->m2x - m21;
+  const double lnprob = hypergeom_ln_prob_dbl(m11, m12, m21, m22);
+  // hypergeom_ln_prob_dbl() has absolute error ~2^{-53} * (1 + z^2/2), and
+  // |log-probability| >= z^2/2; 2^{-40} leaves a wide margin.
+  const double tol = (16 * k2m44) * (4 + fabs(lnprob) + fabs(fp->obs_lnprob));
+  const double diff = lnprob - fp->obs_lnprob;
+  if (diff > tol) {
+    return 1;
+  }
+  if (diff < -tol) {
+    return -1;
+  }
+  double ratio;
+  return HypergeomCompare(fp->obs_m11, fp->obs_m12, fp->obs_m21, fp->obs_m22, S_CAST(int64_t, m22) - fp->obs_m22, &fp->obs_lnprobv_tdr, &ratio);
+}
+
+// Returns the far-side boundary's m21 (-1 if every far-side table is more
+// probable than the observed one), and sets *tie_ptr to 1 iff the boundary
+// table is exactly as probable as the observed one.
+static double Fisher22FarBoundary(Fisher22Far* fp, uint32_t* tie_ptr) {
+  const double mx1 = fp->mx1;
+  const double m2x = fp->m2x;
+  const double m12_minus_m21 = fp->m12_minus_m21;
+  const double obs_m21 = fp->obs_m21;
+  // Newton's method on the approximate log-likelihood difference, starting
+  // from the reflection of the observed table across the mode.  (Log-
+  // likelihood is concave in m21, and it increases toward the mode on this
+  // side.)  The approximate crossing is then confirmed exactly, stepping
+  // one table at a time if necessary.
+  const double modal_m21 = m2x * mx1 / (mx1 + m12_minus_m21 + m2x);
+  // The table at obs_m21 - 1 is more probable than the observed one, so the
+  // boundary is below it.
+  const double max_m21 = obs_m21 - 2;
+  if (max_m21 < 0) {
+    *tie_ptr = 0;
+    return -1;
+  }
+  double m21 = S_CAST(int64_t, 2 * modal_m21 - obs_m21);
+  if (m21 > max_m21) {
+    m21 = max_m21;
+  }
+  if (m21 < 0) {
+    m21 = 0;
+  }
+  // Smallest m21 seen with diff >= 0.  (Without this, an exact or near tie
+  // can make the iteration alternate between m21 and m21 - 1 until the
+  // iteration limit, since diff / ll_deriv rounds to slightly above 1.)
+  double nonneg_m21 = max_m21 + 1;
+  for (uint32_t iter = 0; iter != 64; ++iter) {
+    const double m11 = mx1 - m21;
+    const double m12 = m12_minus_m21 + m21;
+    const double m22 = m2x - m21;
+    const double diff = hypergeom_ln_prob_dbl(m11, m12, m21, m22) - fp->obs_lnprob;
+    double step;
+    if (diff >= 0) {
+      if (m21 == 0) {
+        break;
+      }
+      nonneg_m21 = m21;
+      // Outward: ll_deriv is the log of the outward likelihood ratio.
+      const double ll_deriv = log(m12 * m21 / ((m11 + 1) * (m22 + 1)));
+      step = -ceil(-diff / ll_deriv);
+      if (!(step <= -1)) {
+        step = -1;
+      }
+    } else {
+      // Negative log of the inward likelihood ratio.
+      const double ll_deriv = log((m12 + 1) * (m21 + 1) / (m11 * m22));
+      if (diff > ll_deriv) {
+        break;
+      }
+      step = S_CAST(int64_t, diff / ll_deriv);
+      if (m21 + step >= nonneg_m21) {
+        // The crossing is in (m21, nonneg_m21].
+        step = nonneg_m21 - 1 - m21;
+        if (step < 1) {
+          // The exact confirmation below finishes.
+          break;
+        }
+      }
+    }
+    m21 += step;
+    if (m21 < 0) {
+      m21 = 0;
+    } else if (m21 > max_m21) {
+      m21 = max_m21;
+    }
+  }
+  // Exact confirmation: we want cmp(m21) <= 0 < cmp(m21 + 1).
+  intptr_t cmp = Fisher22FarCompare(fp, m21);
+  while (cmp > 0) {
+    if (m21 == 0) {
+      *tie_ptr = 0;
+      return -1;
+    }
+    m21 -= 1;
+    cmp = Fisher22FarCompare(fp, m21);
+  }
+  while (m21 < max_m21) {
+    const intptr_t next_cmp = Fisher22FarCompare(fp, m21 + 1);
+    if (next_cmp > 0) {
+      break;
+    }
+    m21 += 1;
+    cmp = next_cmp;
+  }
+  *tie_ptr = (cmp == 0);
+  return m21;
+}
+
+// A tail probability as mant * exp(ln_scale).
+typedef struct Fisher22TailStruct {
+  double ln_scale;
+  double mant;
+} Fisher22Tail;
+
+// Lower tail P(X <= m11), from HypergeomUniformApproxTail().
+static Fisher22Tail Fisher22ApproxLowerTail(double m11, double m12, double m21, double m22, uint32_t order) {
+  double ln_scale;
+  double ln_scale_lo;
+  double mant;
+  const uint32_t is_upper = HypergeomUniformApproxTail(m11, m12, m21, m22, order, &ln_scale, &ln_scale_lo, &mant);
+  mant += mant * ln_scale_lo;
+  Fisher22Tail result;
+  if (!is_upper) {
+    result.ln_scale = ln_scale;
+    result.mant = mant;
+  } else {
+    // The upper tail is at most ~1/2.
+    result.ln_scale = 0.0;
+    result.mant = 1 - mant * exp(ln_scale);
+  }
+  return result;
+}
+
+// Lower tail P(X <= m11) from HypergeomUniformLnTail(), as a dd_real
+// probability.
+static dd_real Fisher22LowerTailDdr(double m11, double m12, double m21, double m22, uint32_t order) {
+  uint32_t is_upper;
+  const dd_real ln_tail_ddr = HypergeomUniformLnTail(m11, m12, m21, m22, order, &is_upper, nullptr);
+  const dd_real tail_ddr = ddr_exp(ln_tail_ddr);
+  return is_upper? ddr_negate(ddr_subd(tail_ddr, 1.0)) : tail_ddr;
+}
+
+// log(p) when p > kFisher22RefineMinP: log1p(-(1 - p)), with 1 - p computed
+// directly.  far_m21 and far_tie are from Fisher22FarBoundary().  Returns
+// NaN if neither method applies (not expected).
+static double Fisher22RefineLnP(const Fisher22Far* fp, double far_m21, uint32_t far_tie, int32_t midp) {
+  const double obs_m11 = fp->obs_m11;
+  const double obs_m12 = fp->obs_m12;
+  const double obs_m21 = fp->obs_m21;
+  const double obs_m22 = fp->obs_m22;
+  const dd_real obs_lnprob_ddr = hypergeom_ln_prob_d(obs_m11, obs_m12, obs_m21, obs_m22);
+  const double half_ct = midp? (0.5 * (1 + far_tie)) : 0.0;
+  // Tables with m21 in (far_m21, obs_m21) are more probable than the
+  // observed one.
+  const double center_ct = obs_m21 - far_m21 - 1;
+  const double vv = 1.0 / (1.0 / (obs_m11 + 0.5) + 1.0 / (obs_m12 - 0.5) + 1.0 / (obs_m21 - 0.5) + 1.0 / (obs_m22 + 0.5));
+  const double abs_z = fabs(obs_m11 * obs_m22 - obs_m12 * obs_m21) / ((obs_m11 + obs_m12 + obs_m21 + obs_m22) * sqrt(vv));
+  dd_real complement_ddr;
+  if (center_ct <= Fisher22RefineMaxSumCt(vv, abs_z)) {
+    double m11 = obs_m11;
+    double m12 = obs_m12;
+    double m21 = obs_m21;
+    double m22 = obs_m22;
+    dd_real lik_ddr = ddr_maked(1.0);
+    dd_real sum_ddr = ddr_maked(half_ct);
+    for (double uu = 0; uu < center_ct; uu += 1) {
+      m11 += 1;
+      m22 += 1;
+      lik_ddr = ddr_mul(lik_ddr, ddr_accurate_div(ddr_mul2d(m12, m21), ddr_mul2d(m11, m22)));
+      m12 -= 1;
+      m21 -= 1;
+      sum_ddr = ddr_add(sum_ddr, lik_ddr);
+    }
+    complement_ddr = ddr_mul(ddr_exp(obs_lnprob_ddr), sum_ddr);
+  } else {
+    double tail_terms;
+    double abs_t;
+    double vv2;
+    uint32_t center;
+    const uint32_t near_order = HypergeomUniformOrder(obs_m11, obs_m12, obs_m21, obs_m22, &tail_terms, &abs_t, &vv2, &center);
+    const double fm11 = fp->mx1 - far_m21;
+    const double fm12 = fp->m12_minus_m21 + far_m21;
+    const double fm22 = fp->m2x - far_m21;
+    // (A large center_ct implies far_m21 >= 0 here: with
+    // an empty far tail, every table on the far side is in the centre, so
+    // their total mass would make p small.)
+    const uint32_t far_order = ((far_m21 >= 0) && (fm11 >= 1) && (fm22 >= 1))? HypergeomUniformOrder(fm12, fm11, fm22, far_m21, &tail_terms, &abs_t, &vv2, &center) : 0;
+    if ((!near_order) || (!far_order)) {
+      return S_CAST(double, NAN);
+    }
+    const dd_real tails_ddr = ddr_add(Fisher22LowerTailDdr(obs_m11, obs_m12, obs_m21, obs_m22, near_order), Fisher22LowerTailDdr(fm12, fm11, fm22, far_m21, far_order));
+    complement_ddr = ddr_negate(ddr_subd(tails_ddr, 1.0));
+    if (midp) {
+      complement_ddr = ddr_add(complement_ddr, ddr_muld(ddr_exp(obs_lnprob_ddr), half_ct));
+    }
+  }
+  return ddr_log1p(ddr_negate(complement_ddr)).x[0];
+}
+
+// exp(ln_scale) * mant, avoiding a denormal intermediate result.
+static inline double Fisher22JoinDbl(double ln_scale, double mant) {
+  if (ln_scale > -704.0) {
+    return exp(ln_scale) * mant;
+  }
+  return exp(ln_scale + 64 * kLn2) * mant * k2m64;
+}
+
+// Table normalized as in Fisher22TwoSidedP(), with
+// (obs_m11 + 1) * (obs_m22 + 1) < obs_m12 * obs_m21 (so the next table
+// toward the mode is strictly more probable), and near_order the
+// HypergeomUniformApproxOrder() result for it.
+static double Fisher22TwoSidedPUniform(int64_t obs_m11, int64_t obs_m12, int64_t obs_m21, int64_t obs_m22, uint32_t near_order, int32_t midp, uint32_t logp) {
+  Fisher22Far far;
+  far.obs_m11 = obs_m11;
+  far.obs_m12 = obs_m12;
+  far.obs_m21 = obs_m21;
+  far.obs_m22 = obs_m22;
+  far.mx1 = obs_m11 + obs_m21;
+  far.m2x = obs_m21 + obs_m22;
+  far.m12_minus_m21 = obs_m12 - obs_m21;
+  far.obs_lnprob = hypergeom_ln_prob_dbl(obs_m11, obs_m12, obs_m21, obs_m22);
+  far.obs_lnprobv_tdr = tdr_make1(DBL_MAX);
+  uint32_t far_tie;
+  const double far_m21 = Fisher22FarBoundary(&far, &far_tie);
+
+  const Fisher22Tail near_tail = Fisher22ApproxLowerTail(obs_m11, obs_m12, obs_m21, obs_m22, near_order);
+  double max_ln_scale = near_tail.ln_scale;
+  Fisher22Tail far_tail = {-INFINITY_D, 0.0};
+  if (far_m21 >= 0) {
+    const double fm11 = far.mx1 - far_m21;
+    const double fm12 = far.m12_minus_m21 + far_m21;
+    const double fm22 = far.m2x - far_m21;
+    // The far tail is the lower tail P(X' <= fm12) of the column-swapped
+    // table.
+    double tail_terms;
+    double vv;
+    uint32_t center;
+    const uint32_t far_order = ((fm11 >= 1) && (fm22 >= 1))? HypergeomUniformApproxOrder(fm12, fm11, fm22, far_m21, &tail_terms, &vv, &center) : 0;
+    if (far_order) {
+      far_tail = Fisher22ApproxLowerTail(fm12, fm11, fm22, far_m21, far_order);
+    } else {
+      const dd_real ln_far_ddr = Fisher22FarTailSum(fm11, fm12, far_m21, fm22);
+      far_tail.ln_scale = ln_far_ddr.x[0];
+      far_tail.mant = 1 + ln_far_ddr.x[1];
+    }
+    if (far_tail.ln_scale > max_ln_scale) {
+      max_ln_scale = far_tail.ln_scale;
+    }
+  }
+  // p = T_near + T_far - (midp / 2) * (1 + far_tie) * P(observed), scaled by
+  // exp(-max_ln_scale).  Each subtracted half-probability is at most half of
+  // the tail it belongs to, so there is no harmful cancellation.
+  double scaled = near_tail.mant * exp(near_tail.ln_scale - max_ln_scale);
+  if (far_m21 >= 0) {
+    scaled += far_tail.mant * exp(far_tail.ln_scale - max_ln_scale);
+  }
+  if (midp) {
+    // pmf(observed) <= T_near.  hypergeom_ln_prob_dbl()'s error is only
+    // significant when |log-probability| is large; the subtraction must be
+    // formed in dd since both terms can be ~-700.
+    const double half_ct = 0.5 * (1 + far_tie);
+    dd_real obs_lnprob_ddr = (far.obs_lnprob > -16.0)? ddr_maked(far.obs_lnprob) : hypergeom_ln_prob_d(obs_m11, obs_m12, obs_m21, obs_m22);
+    scaled -= half_ct * exp(ddr_subd(obs_lnprob_ddr, max_ln_scale).x[0]);
+  }
+  const double pval = Fisher22JoinDbl(max_ln_scale, scaled);
+  if (pval >= 1.0) {
+    return logp? 0.0 : 1.0;
+  }
+  if (!logp) {
+    return pval;
+  }
+  if (pval > kFisher22RefineMinP) {
+    const double ln_pval = Fisher22RefineLnP(&far, far_m21, far_tie, midp);
+    if (ln_pval == ln_pval) {
+      return MINV(ln_pval, 0.0);
+    }
+  }
+  return max_ln_scale + log(scaled);
+}
+
+// Returns the HypergeomUniformApproxOrder() for the observed table if
+// Fisher22TwoSidedPUniform() is accurate and predicted to be faster than
+// summation, 0 otherwise.  Table normalized as in Fisher22TwoSidedP().
+static uint32_t Fisher22UniformOrder(double m11, double m12, double m21, double m22, uint32_t near_mode, uint32_t logp) {
+  if ((m21 < 1) || ((m11 + 1) * (m22 + 1) >= m12 * m21)) {
+    return 0;
+  }
+  double tail_terms;
+  double vv;
+  uint32_t center;
+  const uint32_t order = HypergeomUniformApproxOrder(m11, m12, m21, m22, &tail_terms, &vv, &center);
+  if (!order) {
+    return 0;
+  }
+  const double mxx = m11 + m12 + m21 + m22;
+  // Plain-double summation of both tails.
+  double sum_cost = 2 * tail_terms * FISHER22_SUM_STEP_NS;
+  if (near_mode) {
+    // Summation also visits every table between the observed one and the
+    // far-side boundary: ~2 * (distance to the mean).
+    sum_cost += 2 * fabs(m11 * m22 - m12 * m21) / mxx * FISHER22_SUM_STEP_NS;
+  } else {
+    sum_cost += use_tdr_for_hypergeom_lnprob(mxx)? FISHER22_SUM_SEARCH_TDR_NS : FISHER22_SUM_SEARCH_NS;
+  }
+  const double tail_cost = (!center)? kFisher22UniformNs[order] : ((center == 4)? kFisher22UniformCenter4Ns[order] : kFisher22UniformCenter6Ns);
+  double uniform_cost = FISHER22_UNIFORM_SEARCH_NS + 2 * tail_cost;
+  if (logp) {
+    // Two-sided p > kFisher22RefineMinP roughly when |z| < 0.16; then
+    // Fisher22RefineLnP() evaluates P(observed) in dd_real, and sums
+    // ~2|z|sigma tables or uses the dd_real expansion.
+    const double sigma = sqrt(vv);
+    const double abs_z = fabs(m11 * m22 - m12 * m21) / (mxx * sigma);
+    if (abs_z < 0.16) {
+      uniform_cost += kFisher22RefineFixedNs + kFisher22RefineSumNs * MINV(2 * abs_z * sigma, Fisher22RefineMaxSumCt(vv, abs_z));
+    }
+  }
+  return (sum_cost > uniform_cost)? order : 0;
+}
+
+// ---- Expansion-based 2x2 tail sums for 2xk tables ----
+//
+// Fisher23LnPImpl() and Fisher2xkLnPImpl() track the tail boundaries of each base 2x2
+// rank, and then sum each tail table by table; that summation (O(sigma) terms
+// per rank, over O(sigma) ranks) dominates their cost for large tables.  The
+// tail beyond the boundary table is a hypergeometric tail of the rank's own
+// 2x2 distribution, so it can be evaluated in O(1) with the double-precision
+// uniform expansion when it is long.  (The rank's tables are all
+// hypergeometric with the same margins; the relative likelihoods of the
+// outward tables are lik * pmf(table) / pmf(boundary table).)
+#ifndef FISHER2XK_TAIL_SUM_STEP_NS
+// Plain-double tail summation, per predicted table.
+#  define FISHER2XK_TAIL_SUM_STEP_NS 1.2
+#endif
+// hypergeom_ln_prob_d(), used below when the log-probability is below
+// kFisher2xTailDblLnprobMin.
+static const double kFisher2xTailDdrLnprobNs = 1600.0;
+// hypergeom_ln_prob_dbl() is used for pmf(boundary table) when the
+// log-probability is above this, and hypergeom_ln_prob_d() (~1.7 us)
+// otherwise, since the former's absolute error grows with z^2.
+static const double kFisher2xTailDblLnprobMin = -16.0;
+
+// Adds the sum of the relative likelihoods of the tables strictly beyond
+// (m11, m12, m21, m22) in the direction of decreasing m11 and m22 to *total_ptr,
+// where lik is the relative likelihood of (m11, m12, m21, m22) itself.  When
+// summing, stops once *total_ptr stops changing.  Returns the number of
+// summation steps (or a nominal count for the expansion), for
+// cancellation-check pacing.
+//
+// If abs_tail_ptr is non-null, it's set to the absolute probability (under
+// the rank's own 2x2 distribution) of the whole tail when the expansion was
+// used, and -1 otherwise.  "Whole tail" assumes that *total_ptr is the sum of
+// the relative likelihoods of the tables from (m11, m12, m21, m22) inward to
+// the tail boundary on entry; those tables (usually only a few) are converted
+// with the relative likelihood, while the rest of the tail is absolute, so
+// this is unaffected by rounding error accumulated in lik.
+//
+// If abs_if_summed is also set, the absolute tail probability is computed
+// when the tail is summed too: pmf(m11, ...) times the sum of the tail's
+// likelihoods relative to (m11, ...)'s, which is unaffected by rounding error
+// in lik (it cancels).
+static double Fisher2xTailBeyond(double m11, double m12, double m21, double m22, double lik, double* total_ptr, double* abs_tail_ptr, uint32_t abs_if_summed) {
+  if (abs_tail_ptr) {
+    *abs_tail_ptr = -1;
+  }
+  if ((m11 >= 1) && (m22 >= 1) && (lik > 0.0)) {
+    // First table beyond the boundary.
+    const double b11 = m11 - 1;
+    const double b12 = m12 + 1;
+    const double b21 = m21 + 1;
+    const double b22 = m22 - 1;
+    double tail_terms;
+    double vv;
+    uint32_t center;
+    const uint32_t order = HypergeomUniformApproxOrder(b11, b12, b21, b22, &tail_terms, &vv, &center);
+    if (order) {
+      double tail_cost = (!center)? kFisher22UniformNs[order] : ((center == 4)? kFisher22UniformCenter4Ns[order] : kFisher22UniformCenter6Ns);
+      // pmf(m11) ~ exp(-z^2/2) / sqrt(2 pi V); the summation path skips the
+      // log-probability evaluation unless abs_tail_ptr && abs_if_summed.
+      const double dev = m11 * m22 - m12 * m21;
+      const double mxx = m11 + m12 + m21 + m22;
+      if ((!(abs_tail_ptr && abs_if_summed)) && (dev * dev / (mxx * mxx * vv) + log(2 * kPi * vv) > -2 * kFisher2xTailDblLnprobMin)) {
+        tail_cost += kFisher2xTailDdrLnprobNs;
+      }
+      if (tail_terms * FISHER2XK_TAIL_SUM_STEP_NS > tail_cost) {
+        // P(X <= b11) / pmf(m11), times lik.
+        const Fisher22Tail tail = Fisher22ApproxLowerTail(b11, b12, b21, b22, order);
+        double ln_pmf = hypergeom_ln_prob_dbl(m11, m12, m21, m22);
+        double ln_pmf_lo = 0.0;
+        if (ln_pmf < kFisher2xTailDblLnprobMin) {
+          const dd_real ln_pmf_ddr = hypergeom_ln_prob_d(m11, m12, m21, m22);
+          ln_pmf = ln_pmf_ddr.x[0];
+          ln_pmf_lo = ln_pmf_ddr.x[1];
+        }
+        if (abs_tail_ptr) {
+          *abs_tail_ptr = tail.mant * exp(tail.ln_scale) + exp(ln_pmf) * (1 + ln_pmf_lo) * (*total_ptr / lik);
+        }
+        // tail.ln_scale and ln_pmf can both be large and negative; their
+        // difference is what matters.
+        *total_ptr += lik * tail.mant * exp((tail.ln_scale - ln_pmf) - ln_pmf_lo);
+        return 1000;
+      }
+    }
+  }
+  const double m11_start = m11;
+  const double m12_start = m12;
+  const double m21_start = m21;
+  const double m22_start = m22;
+  const double lik_start = lik;
+  double total = *total_ptr;
+  while (1) {
+    m12 += 1;
+    m21 += 1;
+    lik *= m11 * m22 / (m12 * m21);
+    m11 -= 1;
+    m22 -= 1;
+    const double preadd = total;
+    total += lik;
+    if (total == preadd) {
+      break;
+    }
+  }
+  *total_ptr = total;
+  if (abs_tail_ptr && abs_if_summed && (lik_start > 0.0)) {
+    double ln_pmf = hypergeom_ln_prob_dbl(m11_start, m12_start, m21_start, m22_start);
+    double ln_pmf_lo = 0.0;
+    if (ln_pmf < kFisher2xTailDblLnprobMin) {
+      const dd_real ln_pmf_ddr = hypergeom_ln_prob_d(m11_start, m12_start, m21_start, m22_start);
+      ln_pmf = ln_pmf_ddr.x[0];
+      ln_pmf_lo = ln_pmf_ddr.x[1];
+    }
+    *abs_tail_ptr = exp(ln_pmf) * (1 + ln_pmf_lo) * (total / lik_start);
+  }
+  return m11_start - m11;
+}
 
 // obs_m11 + obs_m12 + obs_m21 + obs_m22 assumed to be <2^52.
 // They're defined as int64_ts instead of uint64_ts since signed int <->
@@ -59,6 +622,16 @@ double Fisher22TwoSidedP(int64_t obs_m11, int64_t obs_m12, int64_t obs_m21, int6
     }
   }
 
+  {
+    // Same branch condition as below.
+    const double first_inward_mult0 = m12 * m21 / ((m11 + 1) * (m22 + 1));
+    const double modal_m21_0 = (m21 + m22) * (m11 + m21) / (m11 + m12 + m21 + m22);
+    const uint32_t near_mode = (first_inward_mult0 <= 1) || ((m21 - modal_m21_0) * log(first_inward_mult0) < 672);
+    const uint32_t uniform_order = Fisher22UniformOrder(m11, m12, m21, m22, near_mode, logp);
+    if (uniform_order) {
+      return Fisher22TwoSidedPUniform(obs_m11, obs_m12, obs_m21, obs_m22, uniform_order, midp, logp);
+    }
+  }
   // Iterate outward to floating-point precision limit.
   double lik = 1;
   double tail_sum = 1 - 0.5 * midp;
@@ -138,8 +711,18 @@ double Fisher22TwoSidedP(int64_t obs_m11, int64_t obs_m12, int64_t obs_m21, int6
         break;
       }
     }
-    const double pval = tail_sum / (tail_sum + center_sum);
-    return logp? log(pval) : pval;
+    if (logp) {
+      if (center_sum < tail_sum) {
+        // p > 1/2, so log(p) needs 1 - p to good relative accuracy.
+        // center_sum is relative to P(observed) and covers few tables,
+        // while tail_sum can run over ~1e8 tables with accumulating
+        // rounding error, so use 1 - p = center_sum * P(observed) instead
+        // of center_sum / (tail_sum + center_sum).
+        return log1p(-center_sum * exp(hypergeom_ln_prob_dbl(obs_m11, obs_m12, obs_m21, obs_m22)));
+      }
+      return log(tail_sum / (tail_sum + center_sum));
+    }
+    return tail_sum / (tail_sum + center_sum);
   }
 
   // Now we want to jump near the other tail, without evaluating that many
@@ -461,8 +1044,10 @@ double Fisher22TwoSidedPEx(int64_t obs_m11, int64_t obs_m12, int64_t obs_m21, in
         break;
       }
     }
-    const double pval = tail_sum / (tail_sum + center_sum);
-    return logp? log(pval) : pval;
+    if (logp) {
+      return Fisher22LnPFromSums(tail_sum, center_sum);
+    }
+    return tail_sum / (tail_sum + center_sum);
   }
 
   // First jump to the center and evaluate 1/pmf(mode).
@@ -580,8 +1165,12 @@ double Fisher22TwoSidedPEx(int64_t obs_m11, int64_t obs_m12, int64_t obs_m21, in
       }
       if (ll_deriv == DBL_MAX) {
         ll_deriv = log((m12 + 1) * (m21 + 1) * odds / (m11 * m22));
-        m21 += S_CAST(int64_t, lnprobv_diff / ll_deriv);
       }
+      // Round down, to guarantee we don't overshoot.  (This must happen
+      // whether or not ll_deriv was computed above to tighten
+      // lnprobv_diff_min; otherwise, when one step changes the likelihood by
+      // more than 2^53, the tightening branch repeats forever.)
+      m21 += S_CAST(int64_t, lnprobv_diff / ll_deriv);
     }
   }
   // Sum toward center, until lik >= 1.
@@ -1171,7 +1760,12 @@ static dd_real Fisher23LnLik(uint32_t obs_m11, uint32_t obs_m12, uint32_t obs_m1
 // only used to decide when to switch back to the regular representation; no
 // error bound is tracked for it.  Instead, the likelihood is recomputed from
 // scratch on the switch, so accumulated rounding error does not carry over.
-void Fisher23LnPLeftTailsum(dd_real starting_lnprobv_ddr, uint32_t obs_m11, uint32_t obs_m12, uint32_t obs_m13, uint32_t obs_m21, uint32_t obs_m22, uint32_t obs_m23, double* base_likp, double* base_lnlikp, double* base_epsp, double* saved_m11p, double* saved_m12p, double* saved_m21p, double* saved_m22p, int32_t* tie_ctp, double* totalp, uint32_t* center_is_emptyp) {
+//
+// *abs_tailp is set to the tail's absolute probability under the rank's 2x2
+// distribution when it's available cheaply and accurately (see
+// Fisher2xTailBeyond()), and -1 otherwise.
+static void Fisher23LnPLeftTailsum(dd_real starting_lnprobv_ddr, uint32_t obs_m11, uint32_t obs_m12, uint32_t obs_m13, uint32_t obs_m21, uint32_t obs_m22, uint32_t obs_m23, double* base_likp, double* base_lnlikp, double* base_epsp, double* saved_m11p, double* saved_m12p, double* saved_m21p, double* saved_m22p, int32_t* tie_ctp, double* totalp, uint32_t* center_is_emptyp, double* abs_tailp) {
+  *abs_tailp = -1;
   double total = 0;
   double lik = *base_likp;
   double cur_eps = *base_epsp;
@@ -1188,6 +1782,7 @@ void Fisher23LnPLeftTailsum(dd_real starting_lnprobv_ddr, uint32_t obs_m11, uint
         // lowest-likelihood table on this side is still too probable
         *base_lnlikp = last_lnp;
         *center_is_emptyp = 0;
+        *abs_tailp = 0.0;
         *saved_m11p = m11;
         *saved_m12p = m12;
         *saved_m21p = m21;
@@ -1226,6 +1821,7 @@ void Fisher23LnPLeftTailsum(dd_real starting_lnprobv_ddr, uint32_t obs_m11, uint
       if (prev_numer == 0) {
         // lowest-likelihood table on this side is still too probable
         *center_is_emptyp = 0;
+        *abs_tailp = 0.0;
         *saved_m11p = m11;
         *saved_m12p = m12;
         *saved_m21p = m21;
@@ -1341,34 +1937,241 @@ void Fisher23LnPLeftTailsum(dd_real starting_lnprobv_ddr, uint32_t obs_m11, uint
   // close to the center.
 
   // sum tail to floating-point precision limit
-  m11 = m11_tail;
-  m12 = m12_tail;
-  m21 = m21_tail;
-  m22 = m22_tail;
-  while (1) {
-    m12 += 1;
-    m21 += 1;
-    lik *= m11 * m22 / (m12 * m21);
-    m11 -= 1;
-    m22 -= 1;
-    const double preadd = total;
-    total += lik;
-    if (total == preadd) {
-      break;
-    }
-  }
+  Fisher2xTailBeyond(m11_tail, m12_tail, m21_tail, m22_tail, lik, &total, abs_tailp, 0);
   *totalp = total;
   *center_is_emptyp = 0;
 }
 
-static inline void Fisher23LnPRightTailsum(dd_real starting_lnprobv_ddr, uint32_t obs_m11, uint32_t obs_m12, uint32_t obs_m13, uint32_t obs_m21, uint32_t obs_m22, uint32_t obs_m23, double* base_likp, double* base_lnlikp, double* base_epsp, double* saved_m11p, double* saved_m12p, double* saved_m21p, double* saved_m22p, int32_t* tie_ctp, double* totalp) {
+static inline void Fisher23LnPRightTailsum(dd_real starting_lnprobv_ddr, uint32_t obs_m11, uint32_t obs_m12, uint32_t obs_m13, uint32_t obs_m21, uint32_t obs_m22, uint32_t obs_m23, double* base_likp, double* base_lnlikp, double* base_epsp, double* saved_m11p, double* saved_m12p, double* saved_m21p, double* saved_m22p, int32_t* tie_ctp, double* totalp, double* abs_tailp) {
   uint32_t unused;
-  Fisher23LnPLeftTailsum(starting_lnprobv_ddr, obs_m12, obs_m11, obs_m13, obs_m22, obs_m21, obs_m23, base_likp, base_lnlikp, base_epsp, saved_m12p, saved_m11p, saved_m22p, saved_m21p, tie_ctp, totalp, &unused);
+  Fisher23LnPLeftTailsum(starting_lnprobv_ddr, obs_m12, obs_m11, obs_m13, obs_m22, obs_m21, obs_m23, base_likp, base_lnlikp, base_epsp, saved_m12p, saved_m11p, saved_m22p, saved_m21p, tie_ctp, totalp, &unused, abs_tailp);
 }
 
+// Classifies a table whose relative likelihood (vs. the observed table) was
+// computed as *likp, with relative error < eps: returns 1 if it's more
+// probable than the observed table, 0 otherwise.  Near-ties are resolved
+// exactly (and *likp is updated).
+static uint32_t Fisher23MoreProbable(uint32_t obs_m11, uint32_t obs_m12, uint32_t obs_m13, uint32_t obs_m21, uint32_t obs_m22, uint32_t obs_m23, uint32_t cur_m11, uint32_t cur_m12, dd_real starting_lnprobv_ddr, double eps, double* likp) {
+  if (*likp >= 1 + eps) {
+    return 1;
+  }
+  if (*likp <= 1 - eps) {
+    return 0;
+  }
+  return (Fisher23Compare(obs_m11, obs_m12, obs_m13, obs_m21, obs_m22, obs_m23, cur_m11, cur_m12, starting_lnprobv_ddr, likp) > 0);
+}
+
+// Relative likelihood of the most probable table in rank m13 (computed from
+// scratch with dd_real log-factorials), and its m11.
+static double Fisher23RankMax(uint32_t obs_m11, uint32_t obs_m12, uint32_t obs_m13, uint32_t obs_m21, uint32_t obs_m22, uint32_t obs_m23, double m13, dd_real starting_lnprobv_ddr, double* mode_m11p) {
+  const double c1 = obs_m11 + obs_m21;
+  const double c2 = obs_m12 + obs_m22;
+  const double kk = obs_m11 + obs_m12 + obs_m13 - m13;
+  const double lo = MAXV(0, kk - c2);
+  const double hi = MINV(kk, c1);
+  double x = floor((kk + 1) * (c1 + 1) / (c1 + c2 + 2));
+  x = MINV(MAXV(x, lo), hi);
+  *mode_m11p = x;
+  return ddr_exp(Fisher23LnLik(obs_m11, obs_m12, obs_m13, obs_m21, obs_m22, obs_m23, S_CAST(uint32_t, x), S_CAST(uint32_t, kk - x), starting_lnprobv_ddr)).x[0];
+}
+
+// Sum of the relative likelihoods of the tables in rank m13 = t that are
+// more probable than the observed table, walking outward from the rank's mode
+// (cost proportional to their number).  *nonempty_ptr is set to 0 iff there
+// are none.
+static double Fisher23RankCenterWalk(uint32_t obs_m11, uint32_t obs_m12, uint32_t obs_m13, uint32_t obs_m21, uint32_t obs_m22, uint32_t obs_m23, double t, dd_real starting_lnprobv_ddr, uint32_t* nonempty_ptr) {
+  const double c1 = obs_m11 + obs_m21;
+  const double c2 = obs_m12 + obs_m22;
+  const double kk = obs_m11 + obs_m12 + obs_m13 - t;
+  double mode_m11;
+  double lik = Fisher23RankMax(obs_m11, obs_m12, obs_m13, obs_m21, obs_m22, obs_m23, t, starting_lnprobv_ddr, &mode_m11);
+  if (!Fisher23MoreProbable(obs_m11, obs_m12, obs_m13, obs_m21, obs_m22, obs_m23, S_CAST(uint32_t, mode_m11), S_CAST(uint32_t, kk - mode_m11), starting_lnprobv_ddr, 4 * k2m52, &lik)) {
+    *nonempty_ptr = 0;
+    return 0.0;
+  }
+  *nonempty_ptr = 1;
+  double total = lik;
+  const double lo = MAXV(0, kk - c2);
+  const double hi = MINV(kk, c1);
+  const double mode_lik = lik;
+  // Walk toward small m11.
+  double eps = 4 * k2m52;
+  for (double x = mode_m11; x > lo; ) {
+    // (m11, m12, m21, m22) = (x, kk - x, c1 - x, c2 - kk + x) -> x - 1
+    lik *= x * (c2 - kk + x) / ((kk - x + 1) * (c1 - x + 1));
+    x -= 1;
+    eps += 2 * k2m52;
+    if (!Fisher23MoreProbable(obs_m11, obs_m12, obs_m13, obs_m21, obs_m22, obs_m23, S_CAST(uint32_t, x), S_CAST(uint32_t, kk - x), starting_lnprobv_ddr, eps, &lik)) {
+      break;
+    }
+    total += lik;
+  }
+  // Walk toward large m11.
+  lik = mode_lik;
+  eps = 4 * k2m52;
+  for (double x = mode_m11; x < hi; ) {
+    lik *= (kk - x) * (c1 - x) / ((x + 1) * (c2 - kk + x + 1));
+    x += 1;
+    eps += 2 * k2m52;
+    if (!Fisher23MoreProbable(obs_m11, obs_m12, obs_m13, obs_m21, obs_m22, obs_m23, S_CAST(uint32_t, x), S_CAST(uint32_t, kk - x), starting_lnprobv_ddr, eps, &lik)) {
+      break;
+    }
+    total += lik;
+  }
+  return total;
+}
+
+// Sum of the relative likelihoods of all tables strictly more probable than
+// the observed table (i.e. (1 - p) / P(observed), where p is the non-mid
+// p-value).  Used to get log(p) to good relative accuracy when p is close to
+// 1, where log(outer_sum) can't provide it.  Cost is proportional to the
+// number of such tables (plus a dd_real likelihood evaluation per rank), so
+// this should only be called when p is large.
+//
+// The maximum relative likelihood across a rank is a log-concave function of
+// m13 (see the Fisher2xkLnPImpl() comments), so the nonempty ranks form an
+// interval containing the rank with the largest maximum; we hill-climb to
+// that rank from the marginal mode of m13, and then walk outward in both
+// directions until we hit an empty rank.  Within a rank, the tables more
+// probable than the observed table form an interval around the rank's mode.
+static double Fisher23CenterSum(uint32_t obs_m11, uint32_t obs_m12, uint32_t obs_m13, uint32_t obs_m21, uint32_t obs_m22, uint32_t obs_m23, dd_real starting_lnprobv_ddr) {
+  const double c1 = obs_m11 + obs_m21;
+  const double c2 = obs_m12 + obs_m22;
+  const double c3 = obs_m13 + obs_m23;
+  const double r1 = obs_m11 + obs_m12 + obs_m13;
+  const double nn = c1 + c2 + c3;
+  const double t_lo = MAXV(0, r1 - (c1 + c2));
+  const double t_hi = MINV(c3, r1);
+  double peak = floor((r1 + 1) * (c3 + 1) / (nn + 2));
+  peak = MINV(MAXV(peak, t_lo), t_hi);
+  double unused;
+  double peak_max = Fisher23RankMax(obs_m11, obs_m12, obs_m13, obs_m21, obs_m22, obs_m23, peak, starting_lnprobv_ddr, &unused);
+  for (int32_t dir = -1; dir <= 1; dir += 2) {
+    while (1) {
+      const double t = peak + dir;
+      if ((t < t_lo) || (t > t_hi)) {
+        break;
+      }
+      const double cur_max = Fisher23RankMax(obs_m11, obs_m12, obs_m13, obs_m21, obs_m22, obs_m23, t, starting_lnprobv_ddr, &unused);
+      if (cur_max <= peak_max) {
+        break;
+      }
+      peak = t;
+      peak_max = cur_max;
+    }
+  }
+  double total = 0.0;
+  for (int32_t dir = -1; dir <= 1; dir += 2) {
+    // Downward pass includes the peak rank itself.
+    for (double t = (dir == -1)? peak : (peak + 1); (t >= t_lo) && (t <= t_hi); t += dir) {
+      uint32_t nonempty;
+      const double rank_sum = Fisher23RankCenterWalk(obs_m11, obs_m12, obs_m13, obs_m21, obs_m22, obs_m23, t, starting_lnprobv_ddr, &nonempty);
+      if (!nonempty) {
+        // An empty rank ends this direction, except next to the peak rank
+        // (the hill-climb compares rounded values, so the peak rank may be
+        // empty while an adjacent rank isn't).
+        if ((t != peak) && (t != peak + 1)) {
+          break;
+        }
+        continue;
+      }
+      total += rank_sum;
+    }
+  }
+  return total;
+}
+
+// Above this p-value (before the mid-p adjustment), Fisher23LnPImpl() computes
+// log(p) as log1p(-(1 - p)), with 1 - p accumulated during the main pass (see
+// Fisher23AddRankCenter()) or from Fisher23CenterSum().
+//
+// The main pass's p-value has relative error up to ~100 ULPs for large
+// tables (from the plain-double likelihood-ratio chains and sums), which log
+// p amplifies by ~1/|log p|; 1 - p has relative error of a few ULPs.  For
+// large ranks, where most tails come from the expansion and accumulating
+// 1 - p is nearly free, the threshold is lowered to where the two errors
+// cross over (~0.2-0.3 in Dec 2026 tests: worst log-p error for p in
+// 0.3-0.875 went from 91 to 18.5 ULPs).  Otherwise, ranks' centers would
+// mostly be summed table by table, which costs up to ~4x the main pass for
+// p ~= 0.3, so it's only done when needed to keep log p's relative accuracy
+// from collapsing near p = 1.
+static const double kFisher23RefineMinP = 0.875;
+static const double kFisher23RefineMinPLarge = 0.25;
+
+// "Large": the observed rank's 2x2 standard deviation is at least this.
+static const double kFisher23LargeRankSd = 250;
+
+// Fisher23LnPImpl() accumulates 1 - p during the main pass when the chi-square
+// approximation of the p-value (from the likelihood-ratio statistic, 2 df)
+// exceeds this (kFisher23TrackCenterMinApproxP for small ranks, ...Large for
+// large ones).  If it doesn't, but the p-value turns out to be above the
+// refinement threshold anyway, Fisher23CenterSum() is used when p >
+// kFisher23RefineMinP, and the main pass's result otherwise.
+static const double kFisher23TrackCenterMinApproxP = 0.75;
+static const double kFisher23TrackCenterMinApproxPLarge = 0.15;
+
+// A rank's center mass (the total relative likelihood of its tables that
+// are more probable than the observed table) is computed as the rank's total
+// times (1 - its tails' absolute probabilities) when that factor is at least
+// this; otherwise the cancellation could amplify the tails' rounding error
+// (~2^-51 relative) too much, so it's summed directly.
+static const double kFisher23CenterMinFrac = 0.125;
+
+// exp(-G/2), where G is the likelihood-ratio statistic of the table.
+static double Fisher23ApproxP(uint32_t m11, uint32_t m12, uint32_t m13, uint32_t m21, uint32_t m22, uint32_t m23) {
+  const double cells[6] = {S_CAST(double, m11), S_CAST(double, m12), S_CAST(double, m13), S_CAST(double, m21), S_CAST(double, m22), S_CAST(double, m23)};
+  const double r1 = cells[0] + cells[1] + cells[2];
+  const double r2 = cells[3] + cells[4] + cells[5];
+  const double nn = r1 + r2;
+  double half_g = 0.0;
+  for (uint32_t col = 0; col != 3; ++col) {
+    const double cc = cells[col] + cells[col + 3];
+    for (uint32_t row = 0; row != 2; ++row) {
+      const double oo = cells[col + 3 * row];
+      if (oo != 0) {
+        half_g += oo * log(oo * nn / (cc * (row? r2 : r1)));
+      }
+    }
+  }
+  return exp(-half_g);
+}
+
+// Adds rank t's center mass to *center_sum_ptr, given the rank's total
+// relative likelihood rank_lik and the absolute probabilities (under the
+// rank's 2x2 distribution) of its two tails of tables no more probable than
+// the observed table, or -1 where unavailable.
+//
+// (The tails' relative likelihoods, as summed by the main pass, aren't used:
+// they're computed relative to boundary likelihoods carried across ranks,
+// which accumulate rounding error, and the subtraction amplifies it by
+// ~p / (1 - p).)
+static void Fisher23AddRankCenter(uint32_t obs_m11, uint32_t obs_m12, uint32_t obs_m13, uint32_t obs_m21, uint32_t obs_m22, uint32_t obs_m23, double t, double rank_lik, double abs_tail1, double abs_tail2, dd_real starting_lnprobv_ddr, double* center_sum_ptr) {
+  if ((abs_tail1 >= 0) && (abs_tail2 >= 0)) {
+    const double frac = (1 - abs_tail1) - abs_tail2;
+    if (frac >= kFisher23CenterMinFrac) {
+      *center_sum_ptr += rank_lik * frac;
+      return;
+    }
+  }
+  uint32_t unused;
+  *center_sum_ptr += Fisher23RankCenterWalk(obs_m11, obs_m12, obs_m13, obs_m21, obs_m22, obs_m23, t, starting_lnprobv_ddr, &unused);
+}
+
+// ln(p) of Fisher22TwoSidedP(), skipping its log(p) refinement for p near 1
+// unless refine is set.
+static double Fisher22LnPRefine(int64_t obs_m11, int64_t obs_m12, int64_t obs_m21, int64_t obs_m22, uint32_t midp, uint32_t refine) {
+  if (refine) {
+    return Fisher22TwoSidedP(obs_m11, obs_m12, obs_m21, obs_m22, midp, 1);
+  }
+  return log(Fisher22TwoSidedP(obs_m11, obs_m12, obs_m21, obs_m22, midp, 0));
+}
+
+// Returns ln(p).  When refine is unset, log(p) for p near 1 doesn't get the
+// extra work needed for good relative accuracy (only the p-value itself is
+// needed then).
 // obs_m11 + obs_m12 + obs_m13 + obs_m21 + obs_m22 + obs_m23 assumed to be
 // <2^31.
-double Fisher23LnP(int32_t obs_m11, int32_t obs_m12, int32_t obs_m13, int32_t obs_m21, int32_t obs_m22, int32_t obs_m23, uint32_t midp) {
+static double Fisher23LnPImpl(int32_t obs_m11, int32_t obs_m12, int32_t obs_m13, int32_t obs_m21, int32_t obs_m22, int32_t obs_m23, uint32_t midp, uint32_t refine) {
   // Normalize: m11 + m21 >= m12 + m22 >= m13 + m23,
   //            m13 * (m21 + m22) <= m23 * (m11 + m12)
   // Note that columns are reversed from PLINK 1.9 fisher23().
@@ -1389,7 +2192,7 @@ double Fisher23LnP(int32_t obs_m11, int32_t obs_m12, int32_t obs_m13, int32_t ob
           swap_i32(&mx2i, &mx3i);
         }
         if (mx3i == 0) {
-          return Fisher22TwoSidedP(obs_m11, obs_m12, obs_m21, obs_m22, midp, 1);
+          return Fisher22LnPRefine(obs_m11, obs_m12, obs_m21, obs_m22, midp, refine);
         }
       }
       if (mx1i < mx2i) {
@@ -1466,11 +2269,41 @@ double Fisher23LnP(int32_t obs_m11, int32_t obs_m12, int32_t obs_m13, int32_t ob
     ddr_sub(ddr_lfact(mx1 + mx2),
             ddr_add(ddr_add_lfacts(mx1, mx2), starting_lnprobv_ddr));
 
+  // When the p-value is likely to be above kFisher23RefineMinP, we also
+  // accumulate 1 - p (in starting_prob units) in center_sum: for each rank
+  // visited, the total relative likelihood of the tables more probable than
+  // the observed table.  (Ranks that aren't visited have none.)  This needs
+  // each rank's total relative likelihood, which we update incrementally,
+  // recomputing it from scratch every kRankLikRefresh ranks to bound the
+  // accumulated rounding error.
+  double refine_min_p = kFisher23RefineMinP;
+  double track_min_approx_p = kFisher23TrackCenterMinApproxP;
+  {
+    const double kk = obs_m11 + obs_m12;
+    const double cc = mx1 + mx2;
+    const double rank_var = kk * mx1 * mx2 * (cc - kk) / (cc * cc * MAXV(cc - 1, 1));
+    if (rank_var >= kFisher23LargeRankSd * kFisher23LargeRankSd) {
+      refine_min_p = kFisher23RefineMinPLarge;
+      track_min_approx_p = kFisher23TrackCenterMinApproxPLarge;
+    }
+  }
+  const uint32_t track_center = refine && (Fisher23ApproxP(obs_m11, obs_m12, obs_m13, obs_m21, obs_m22, obs_m23) > track_min_approx_p);
+  const uint32_t kRankLikRefresh = 16;
+  double center_sum = 0.0;
+  double orig_rank_lik = 0.0;
+  if (track_center) {
+    orig_rank_lik = exp(ddr_sub(rank_relative_lnprobf_ddr, ddr_sort_and_add_4_lfacts(obs_m13, obs_m23, m1x - obs_m13, m2x - obs_m23)).x[0]);
+    // The starting rank's tails were summed by Fisher23LnStartingRank(), so
+    // its center is summed directly.
+    Fisher23AddRankCenter(obs_m11, obs_m12, obs_m13, obs_m21, obs_m22, obs_m23, obs_m13, orig_rank_lik, -1, -1, starting_lnprobv_ddr, &center_sum);
+  }
+
   // outer_sum, orig_base_likl, and orig_base_likr are expressed as multiples
   // of starting_prob.
   for (uint32_t m13_decreasing = 0; m13_decreasing != 2; ++m13_decreasing) {
     double m13 = obs_m13;
     double m23 = obs_m23;
+    double cur_rank_lik = orig_rank_lik;
     // left = small m11 and m22; right = large m11 and m22.
     double l11 = orig_saved_l11;
     double l12 = orig_saved_l12;
@@ -1528,9 +2361,19 @@ double Fisher23LnP(int32_t obs_m11, int32_t obs_m12, int32_t obs_m13, int32_t ob
         base_likl *= lik_mult;
         base_epsl += 2 * k2m52;
       }
+      if (track_center) {
+        if ((abs_i32(m13_decr) % kRankLikRefresh) == 0) {
+          cur_rank_lik = exp(ddr_sub(rank_relative_lnprobf_ddr, ddr_sort_and_add_4_lfacts(m13, m23, m1x - m13, m2x - m23)).x[0]);
+        } else if (m13_decreasing) {
+          cur_rank_lik *= (m13 + 1) * (m2x - m23 + 1) / (m23 * (m1x - m13));
+        } else {
+          cur_rank_lik *= (m23 + 1) * (m1x - m13 + 1) / (m13 * (m2x - m23));
+        }
+      }
       double tail_incr1 = 0.0;
+      double abs_tail1;
       uint32_t center_is_empty;
-      Fisher23LnPLeftTailsum(starting_lnprobv_ddr, obs_m11, obs_m12, obs_m13, obs_m21, obs_m22, obs_m23, &base_likl, &base_lnlikl, &base_epsl, &l11, &l12, &l21, &l22, &tie_ct, &tail_incr1, &center_is_empty);
+      Fisher23LnPLeftTailsum(starting_lnprobv_ddr, obs_m11, obs_m12, obs_m13, obs_m21, obs_m22, obs_m23, &base_likl, &base_lnlikl, &base_epsl, &l11, &l12, &l21, &l22, &tie_ct, &tail_incr1, &center_is_empty, &abs_tail1);
       if (center_is_empty) {
         // All tables in this rank, and all subsequent ranks, are no more
         // probable than the initial table, and we've already counted ties.
@@ -1598,12 +2441,27 @@ double Fisher23LnP(int32_t obs_m11, int32_t obs_m12, int32_t obs_m13, int32_t ob
         base_epsr += 2 * k2m52;
       }
       double tail_incr2 = 0.0;
-      Fisher23LnPRightTailsum(starting_lnprobv_ddr, obs_m11, obs_m12, obs_m13, obs_m21, obs_m22, obs_m23, &base_likr, &base_lnlikr, &base_epsr, &r11, &r12, &r21, &r22, &tie_ct, &tail_incr2);
+      double abs_tail2;
+      Fisher23LnPRightTailsum(starting_lnprobv_ddr, obs_m11, obs_m12, obs_m13, obs_m21, obs_m22, obs_m23, &base_likr, &base_lnlikr, &base_epsr, &r11, &r12, &r21, &r22, &tie_ct, &tail_incr2, &abs_tail2);
       outer_sum += tail_incr2;
+      if (track_center) {
+        Fisher23AddRankCenter(obs_m11, obs_m12, obs_m13, obs_m21, obs_m22, obs_m23, m13, cur_rank_lik, abs_tail1, abs_tail2, starting_lnprobv_ddr, &center_sum);
+      }
     }
   }
-  const double starting_lnprob =
-    ddr_add(lnprobf_ddr, starting_lnprobv_ddr).x[0];
+  const dd_real starting_lnprob_ddr = ddr_add(lnprobf_ddr, starting_lnprobv_ddr);
+  const double starting_lnprob = starting_lnprob_ddr.x[0];
+  const double main_lnp = log(outer_sum) + starting_lnprob;
+  if (refine && (main_lnp > log(refine_min_p)) && (track_center || (main_lnp > log(kFisher23RefineMinP)))) {
+    // outer_sum * P(observed) is only accurate to ~2^-52 in absolute terms,
+    // which isn't enough relative accuracy for log(p) near 0.  Compute
+    // 1 - p directly instead.
+    double one_minus_p_rel = track_center? center_sum : Fisher23CenterSum(obs_m11, obs_m12, obs_m13, obs_m21, obs_m22, obs_m23, starting_lnprobv_ddr);
+    if (midp) {
+      one_minus_p_rel += tie_ct * 0.5;
+    }
+    return log1p(-one_minus_p_rel * ddr_exp(starting_lnprob_ddr).x[0]);
+  }
   if (midp) {
     outer_sum -= tie_ct * 0.5;
   }
@@ -1616,17 +2474,17 @@ double Fisher23LnP(int32_t obs_m11, int32_t obs_m12, int32_t obs_m13, int32_t ob
   return result;
 }
 
-// 2xk generalization of Fisher23LnP().
+// 2xk generalization of Fisher23LnPImpl().
 //
 // Columns are sorted in decreasing-total order.  The two largest columns
 // (indexes 0 and 1) form the base 2x2 ranks, which are handled in essentially
-// the same way as Fisher23LnP(): we track the positions of the left and right
+// the same way as Fisher23LnPImpl(): we track the positions of the left and right
 // tail boundaries as we move between adjacent ranks, so we only need to visit
-// the tables near them.  Column 2 plays the role of Fisher23LnP()'s third
+// the tables near them.  Column 2 plays the role of Fisher23LnPImpl()'s third
 // column.  Each additional column j>2 adds a level of recursion: for each
 // possible row-1 value of column j, we evaluate the 2xj subproblem.
 //
-// The important differences from Fisher23LnP() are:
+// The important differences from Fisher23LnPImpl() are:
 // 1. At every level, iteration starts from the modal rank of the current
 //    subproblem, instead of from the rank containing the observed table.
 //    Over a single level, the maximum relative-likelihood across a rank is a
@@ -1663,9 +2521,9 @@ double Fisher23LnP(int32_t obs_m11, int32_t obs_m12, int32_t obs_m13, int32_t ob
 // Unfilled entries are zero, which can't collide with a real value since
 // ddr_lfact(n) > 0 for n >= 2.  Each entry is computed by ddr_lfact() itself,
 // so results are identical to the uncached computation.
-// The Fisher2xkLnP() and Fisher3xkLnP() searches evaluate log-factorials of
+// The Fisher2xkLnPImpl() and Fisher3xkLnPImpl() searches evaluate log-factorials of
 // many nearby arguments repeatedly, so this is worthwhile there; it isn't for
-// Fisher23LnP(), which only makes a constant number of ddr_lfact() calls.
+// Fisher23LnPImpl(), which only makes a constant number of ddr_lfact() calls.
 typedef struct LfactCacheStruct {
   dd_real* vals;
   uint32_t size;
@@ -1760,6 +2618,9 @@ typedef struct FisherMemoEntryStruct {
   dd_real fixed_lfact_sum;
   double sum_incr;
   double tie_incr;
+  // Center (strictly more probable) mass, when tracked; see
+  // Fisher2xkCtx.center_sum.
+  double center_incr;
   uint64_t prod_hash;
   // Hash of (state, prod_hash); 0 = empty slot.
   uint64_t hash;
@@ -1778,7 +2639,7 @@ typedef struct FisherMemoStruct {
 } FisherMemo;
 
 // Work budgets for the memoized recursion, as multiples of the predicted
-// meet-in-the-middle cost (see Fisher2xkLnP()).  These were calibrated so
+// meet-in-the-middle cost (see Fisher2xkLnPImpl()).  These were calibrated so
 // that the budget corresponds to roughly the median meet-in-the-middle
 // runtime for that prediction.
 static const double kFisher2xkMemoBudgetMult = 1.2;
@@ -1949,7 +2810,7 @@ static FisherMemoEntry* FisherMemoLookup(FisherMemo* memop, const int32_t* state
   }
 }
 
-static void FisherMemoInsert(FisherMemo* memop, const int32_t* state, uint64_t prod_hash, dd_real fixed_lfact_sum, uint32_t status, double sum_incr, double tie_incr) {
+static void FisherMemoInsert(FisherMemo* memop, const int32_t* state, uint64_t prod_hash, dd_real fixed_lfact_sum, uint32_t status, double sum_incr, double tie_incr, double center_incr) {
   if (memop->ct >= kFisherMemoMaxLoad * memop->capacity) {
     if (memop->capacity == memop->max_capacity) {
       return;
@@ -1986,6 +2847,7 @@ static void FisherMemoInsert(FisherMemo* memop, const int32_t* state, uint64_t p
   entryp->fixed_lfact_sum = fixed_lfact_sum;
   entryp->sum_incr = sum_incr;
   entryp->tie_incr = tie_incr;
+  entryp->center_incr = center_incr;
   entryp->prod_hash = prod_hash;
   entryp->hash = hash;
   memcpy(entryp->state, state, 4 * sizeof(int32_t));
@@ -2033,6 +2895,12 @@ typedef struct Fisher2xkCtxStruct {
   // probability.
   double outer_sum;
   double tie_ct;
+  // When track_center is set, center_sum accumulates the relative likelihoods
+  // of the tables strictly more probable than the observed table (i.e.
+  // (1 - p) / P(observed)), for log(p) with p near 1; see
+  // Fisher2xkAddRankCenter() and FisherMitm.group_u.
+  uint32_t track_center;
+  double center_sum;
   // Meet-in-the-middle state (see Fisher2xkMitmRecord()); nullptr when
   // disabled.
   struct Fisher2xkMitmStruct* mitm;
@@ -2332,8 +3200,14 @@ static void Fisher2xkClosedFormSum(Fisher2xkCtx* ctxp, uint32_t level, int32_t r
 //   from scratch, so error does not accumulate.
 // - When the saved table's likelihood is within epsilon of the observed
 //   table's, the near-tie is resolved before choosing a direction.
-static void Fisher2xkBaseTailsum(Fisher2xkCtx* ctxp, uint32_t swap01, uint32_t entry_above, uint32_t skip_sum, double* base_likp, double* base_lnlikp, double* base_epsp, double* saved_m11p, double* saved_m12p, double* saved_m21p, double* saved_m22p, double* totalp, uint32_t* center_is_emptyp) {
+// - If abs_tailp is non-null, it's set to the tail's absolute probability
+//   under the rank's own 2x2 distribution (0 for an empty tail), or -1 when
+//   unavailable (center_is_empty, skip_sum).
+static void Fisher2xkBaseTailsum(Fisher2xkCtx* ctxp, uint32_t swap01, uint32_t entry_above, uint32_t skip_sum, double* base_likp, double* base_lnlikp, double* base_epsp, double* saved_m11p, double* saved_m12p, double* saved_m21p, double* saved_m22p, double* totalp, uint32_t* center_is_emptyp, double* abs_tailp) {
   double total = 0;
+  if (abs_tailp) {
+    *abs_tailp = 0.0;
+  }
   double lik = *base_likp;
   double cur_eps = *base_epsp;
   double m11 = *saved_m11p;
@@ -2452,6 +3326,9 @@ static void Fisher2xkBaseTailsum(Fisher2xkCtx* ctxp, uint32_t swap01, uint32_t e
             ctxp->tie_ct += tie_ct_incr + (lik_mult_numer == lik_mult_denom);
           }
           *center_is_emptyp = 1;
+          if (abs_tailp) {
+            *abs_tailp = -1;
+          }
           return;
         }
       }
@@ -2483,28 +3360,15 @@ static void Fisher2xkBaseTailsum(Fisher2xkCtx* ctxp, uint32_t swap01, uint32_t e
   *saved_m22p = m22;
   if (skip_sum) {
     *totalp = 0.0;
+    if (abs_tailp) {
+      *abs_tailp = -1;
+    }
     return;
   }
 
   // sum tail to floating-point precision limit
-  m11 = m11_tail;
-  m12 = m12_tail;
-  m21 = m21_tail;
-  m22 = m22_tail;
-  const double m11_start = m11;
-  while (1) {
-    m12 += 1;
-    m21 += 1;
-    lik *= m11 * m22 / (m12 * m21);
-    m11 -= 1;
-    m22 -= 1;
-    const double preadd = total;
-    total += lik;
-    if (total == preadd) {
-      break;
-    }
-  }
-  ctxp->check_only_work += S_CAST(uint64_t, m11_start - m11);
+  const double steps = Fisher2xTailBeyond(m11_tail, m12_tail, m21_tail, m22_tail, lik, &total, abs_tailp, 1);
+  ctxp->check_only_work += S_CAST(uint64_t, steps);
   *totalp = total;
 }
 
@@ -2563,6 +3427,125 @@ static inline double Fisher2xkSymFactor(const Fisher2xkCtx* ctxp, uint32_t level
   return S_CAST(double, n) / S_CAST(double, m);
 }
 
+// ---- Center tracking (see Fisher2xkCtx.center_sum) ----
+//
+// Each base rank (fixed cur_r1[2..]; columns 0 and 1 have row-1 total
+// rank_r1) has two tails of tables no more probable than the observed table,
+// and a center of strictly more probable tables between them.  As in
+// Fisher23AddRankCenter(), the center's mass is the rank's closed-form total
+// times (1 - the tails' absolute probabilities) when that factor is at least
+// kFisher23CenterMinFrac, and is otherwise summed by walking outward from the
+// rank's mode.
+
+static inline uint32_t Fisher2xkMoreProbable(Fisher2xkCtx* ctxp, dd_real lnlik_ddr);
+
+// Total relative likelihood of the base rank.
+static double Fisher2xkRankLik(Fisher2xkCtx* ctxp, int32_t rank_r1) {
+  const uint32_t col_ct = ctxp->col_ct;
+  const int32_t* col_tots = ctxp->col_tots;
+  const int32_t* cur_r1 = ctxp->cur_r1;
+  double* lfact_args = ctxp->lfact_args_buf;
+  // (cum_col_tots[] isn't fully initialized in Fisher33Base()'s view.)
+  const double inner_col_tot = S_CAST(double, col_tots[0]) + col_tots[1];
+  uint32_t lfact_arg_ct = 0;
+  if (!ctxp->fixed_lfact_sums) {
+    for (uint32_t col_idx = 3; col_idx < col_ct; ++col_idx) {
+      lfact_args[lfact_arg_ct++] = cur_r1[col_idx];
+      lfact_args[lfact_arg_ct++] = col_tots[col_idx] - cur_r1[col_idx];
+    }
+  }
+  lfact_args[lfact_arg_ct++] = cur_r1[2];
+  lfact_args[lfact_arg_ct++] = col_tots[2] - cur_r1[2];
+  lfact_args[lfact_arg_ct++] = rank_r1;
+  lfact_args[lfact_arg_ct++] = inner_col_tot - rank_r1;
+  dd_real lfact_sum_ddr = CachedSortAndAddLfacts(ctxp->lfact_cachep, lfact_arg_ct, lfact_args);
+  if (ctxp->fixed_lfact_sums) {
+    lfact_sum_ddr = ddr_add(lfact_sum_ddr, ctxp->fixed_lfact_sums[2]);
+  }
+  const dd_real lnlik_ddr = ddr_sub(ddr_sub(ctxp->inner_const_ddrs[2], ctxp->starting_lnprobv_ddr), lfact_sum_ddr);
+  return exp(lnlik_ddr.x[0]) * (1 + lnlik_ddr.x[1]);
+}
+
+// Sum of the relative likelihoods of the base rank's tables that are strictly
+// more probable than the observed table, walking outward from the rank's
+// mode.  cur_r1[0..1] are restored on exit.
+static double Fisher2xkRankCenterWalk(Fisher2xkCtx* ctxp, int32_t rank_r1) {
+  int32_t* cur_r1 = ctxp->cur_r1;
+  const double c0 = ctxp->col_tots[0];
+  const double c1 = ctxp->col_tots[1];
+  const double rr = rank_r1;
+  const double x_lo = MAXV(0, rr - c1);
+  const double x_hi = MINV(rr, c0);
+  double x_mode = floor((rr + 1) * (c0 + 1) / (c0 + c1 + 2));
+  x_mode = MINV(MAXV(x_mode, x_lo), x_hi);
+  const int32_t saved0 = cur_r1[0];
+  const int32_t saved1 = cur_r1[1];
+  cur_r1[0] = S_CAST(int32_t, x_mode);
+  cur_r1[1] = S_CAST(int32_t, rr - x_mode);
+  const dd_real lnlik_ddr = Fisher2xkLnLik(ctxp, 2);
+  double total = 0.0;
+  if (Fisher2xkMoreProbable(ctxp, lnlik_ddr)) {
+    const double mode_lik = exp(lnlik_ddr.x[0]) * (1 + lnlik_ddr.x[1]);
+    total = mode_lik;
+    double total_err = 0.0;
+    for (int32_t dir = -1; dir <= 1; dir += 2) {
+      double x = x_mode;
+      double lik = mode_lik;
+      double eps = 4 * k2m52;
+      while (1) {
+        double ratio;
+        if (dir < 0) {
+          if (x == x_lo) {
+            break;
+          }
+          ratio = x * (c1 - rr + x) / ((c0 - x + 1) * (rr - x + 1));
+          x -= 1;
+        } else {
+          if (x == x_hi) {
+            break;
+          }
+          ratio = (c0 - x) * (rr - x) / ((x + 1) * (c1 - rr + x + 1));
+          x += 1;
+        }
+        lik *= ratio;
+        eps += 2 * k2m52;
+        if (lik < 1 + eps) {
+          if (lik <= 1 - eps) {
+            break;
+          }
+          cur_r1[0] = S_CAST(int32_t, x);
+          cur_r1[1] = S_CAST(int32_t, rr - x);
+          if (Fisher2xkCompare(ctxp, &lik) <= 0) {
+            break;
+          }
+          eps = 3 * k2m52;
+        }
+        neumaier_add(lik, &total, &total_err);
+        ctxp->work += 1;
+      }
+    }
+    total += total_err;
+  }
+  cur_r1[0] = saved0;
+  cur_r1[1] = saved1;
+  return total;
+}
+
+// Adds weight times the base rank's center mass to the compensated sum
+// (*sum_ptr, *err_ptr), given the absolute probabilities of its two tails (-1
+// where unavailable).  (A plain running sum over the ~1e3-1e4 ranks of a 2x4
+// table with N = 3e6 had ~2e-14 relative error.)
+static void Fisher2xkAddRankCenter(Fisher2xkCtx* ctxp, int32_t rank_r1, double abs_tail1, double abs_tail2, double weight, double* sum_ptr, double* err_ptr) {
+  if ((abs_tail1 >= 0) && (abs_tail2 >= 0)) {
+    const double frac = (1 - abs_tail1) - abs_tail2;
+    if (frac >= kFisher23CenterMinFrac) {
+      neumaier_add(weight * Fisher2xkRankLik(ctxp, rank_r1) * frac, sum_ptr, err_ptr);
+      return;
+    }
+  }
+  neumaier_add(weight * Fisher2xkRankCenterWalk(ctxp, rank_r1), sum_ptr, err_ptr);
+}
+
 // On entry, cur_r1[0..2] must be the mode of the 2x3 subproblem with row-1
 // total row1_tot and the current cur_r1[3..] values.  It is restored on exit.
 static uint32_t Fisher2xkLevel2(Fisher2xkCtx* ctxp, int32_t row1_tot) {
@@ -2597,7 +3580,7 @@ static uint32_t Fisher2xkLevel2(Fisher2xkCtx* ctxp, int32_t row1_tot) {
   }
   // Mode of the starting rank is more probable than the observed table.
   // Find its tail boundaries by walking outward from the mode.
-  // As in Fisher23LnP(), "left" = small m11 and m22.
+  // As in Fisher23LnPImpl(), "left" = small m11 and m22.
   double orig_saved_l11 = mode0;
   double orig_saved_l12 = mode1;
   double orig_saved_l21 = col_tots[0] - mode0;
@@ -2612,18 +3595,28 @@ static uint32_t Fisher2xkLevel2(Fisher2xkCtx* ctxp, int32_t row1_tot) {
   double orig_base_likr = orig_base_lik;
   double orig_base_lnlikr = orig_base_lnlik;
   double orig_base_epsr = orig_base_eps;
+  // This subproblem's center mass (compensated), added to center_sum at the
+  // end.
+  double center_sub = 0.0;
+  double center_err = 0.0;
   {
     // See Fisher2xkSymFactor().  Tail boundaries must be tracked even when
     // the rank's contribution is skipped.
     const double weight = Fisher2xkSymFactor(ctxp, 2);
     const double saved_tie_ct = ctxp->tie_ct;
     uint32_t center_is_empty;
+    const uint32_t track_center = ctxp->track_center && (weight != 0);
+    double abs_tail1;
+    double abs_tail2;
     double tail_incr1 = 0.0;
-    Fisher2xkBaseTailsum(ctxp, 0, 1, weight == 0, &orig_base_likl, &orig_base_lnlikl, &orig_base_epsl, &orig_saved_l11, &orig_saved_l12, &orig_saved_l21, &orig_saved_l22, &tail_incr1, &center_is_empty);
+    Fisher2xkBaseTailsum(ctxp, 0, 1, weight == 0, &orig_base_likl, &orig_base_lnlikl, &orig_base_epsl, &orig_saved_l11, &orig_saved_l12, &orig_saved_l21, &orig_saved_l22, &tail_incr1, &center_is_empty, track_center? (&abs_tail1) : nullptr);
     double tail_incr2 = 0.0;
-    Fisher2xkBaseTailsum(ctxp, 1, 1, weight == 0, &orig_base_likr, &orig_base_lnlikr, &orig_base_epsr, &orig_saved_r12, &orig_saved_r11, &orig_saved_r22, &orig_saved_r21, &tail_incr2, &center_is_empty);
+    Fisher2xkBaseTailsum(ctxp, 1, 1, weight == 0, &orig_base_likr, &orig_base_lnlikr, &orig_base_epsr, &orig_saved_r12, &orig_saved_r11, &orig_saved_r22, &orig_saved_r21, &tail_incr2, &center_is_empty, track_center? (&abs_tail2) : nullptr);
     ctxp->outer_sum += weight * (tail_incr1 + tail_incr2);
     ctxp->tie_ct = saved_tie_ct + weight * (ctxp->tie_ct - saved_tie_ct);
+    if (track_center) {
+      Fisher2xkAddRankCenter(ctxp, row1_tot - mode2, abs_tail1, abs_tail2, weight, &center_sub, &center_err);
+    }
   }
 
   for (uint32_t m13_decreasing = 0; m13_decreasing != 2; ++m13_decreasing) {
@@ -2692,9 +3685,12 @@ static uint32_t Fisher2xkLevel2(Fisher2xkCtx* ctxp, int32_t row1_tot) {
       }
       const double weight = Fisher2xkSymFactor(ctxp, 2);
       const double saved_tie_ct = ctxp->tie_ct;
+      const uint32_t track_center = ctxp->track_center && (weight != 0);
+      double abs_tail1;
+      double abs_tail2;
       double tail_incr1 = 0.0;
       uint32_t center_is_empty;
-      Fisher2xkBaseTailsum(ctxp, 0, 0, weight == 0, &base_likl, &base_lnlikl, &base_epsl, &l11, &l12, &l21, &l22, &tail_incr1, &center_is_empty);
+      Fisher2xkBaseTailsum(ctxp, 0, 0, weight == 0, &base_likl, &base_lnlikl, &base_epsl, &l11, &l12, &l21, &l22, &tail_incr1, &center_is_empty, track_center? (&abs_tail1) : nullptr);
       if (center_is_empty) {
         // Empty ranks (including any ties counted for this one) are never
         // weighted.
@@ -2733,14 +3729,18 @@ static uint32_t Fisher2xkLevel2(Fisher2xkCtx* ctxp, int32_t row1_tot) {
         base_epsr += 2 * k2m52;
       }
       double tail_incr2 = 0.0;
-      Fisher2xkBaseTailsum(ctxp, 1, 0, weight == 0, &base_likr, &base_lnlikr, &base_epsr, &r12, &r11, &r22, &r21, &tail_incr2, &center_is_empty);
+      Fisher2xkBaseTailsum(ctxp, 1, 0, weight == 0, &base_likr, &base_lnlikr, &base_epsr, &r12, &r11, &r22, &r21, &tail_incr2, &center_is_empty, track_center? (&abs_tail2) : nullptr);
       ctxp->outer_sum += weight * (tail_incr1 + tail_incr2);
       ctxp->tie_ct = saved_tie_ct + weight * (ctxp->tie_ct - saved_tie_ct);
+      if (track_center) {
+        Fisher2xkAddRankCenter(ctxp, row1_tot - S_CAST(int32_t, m13), abs_tail1, abs_tail2, weight, &center_sub, &center_err);
+      }
     }
   }
   cur_r1[0] = mode0;
   cur_r1[1] = mode1;
   cur_r1[2] = mode2;
+  ctxp->center_sum += center_sub + center_err;
   return kFisher2xkNonempty;
 }
 
@@ -2879,6 +3879,29 @@ typedef struct FisherMitmStruct {
   double sum_err;
   double tie_ct;
   uint32_t nomem;
+  // Center tracking (see Fisher2xkCtx.center_sum).  With track_center set,
+  // the table code supplies, per group, base_center (the first query's center
+  // mass, in its scale) and group_u (the mass, in the first query's scale, of
+  // the inner tables more probable than the observed table even with the
+  // group's last query, i.e. with e(a) > lB_1 - lB_m; from a center-tracked
+  // base recursion at the last query).  A band table (0 < e(a) <= lB_1 -
+  // lB_m) is more probable for every query whose threshold is below e(a), so
+  // its likelihood goes to comp_bucket_sums[] at the first query it counts
+  // for, and query i's center mass is
+  //   exp(lB_i - lB_1) * (group_u + sum_{j > i} comp_bucket_sums[j]
+  //                       + near_more_sums[i] - comp_sub_sums[i]),
+  // with near-ties resolved exactly into near_more_sums[] (more probable for
+  // query i) and comp_sub_sums[] (counted for query i, but more probable for
+  // the last query, so already in group_u).  Only additions are involved,
+  // except for those exact-tie corrections.
+  uint32_t track_center;
+  double base_center;
+  double group_u;
+  double* comp_bucket_sums;
+  double* near_more_sums;
+  double* comp_sub_sums;
+  double center_sum;
+  double center_sum_err;
 } FisherMitm;
 
 // Queries are processed in batches of at most this size, to bound memory
@@ -2927,8 +3950,8 @@ static BoolErr FisherMitmGrow(FisherMitm* mitmp) {
   }
   mitmp->b_vals = S_CAST(int32_t*, new_buf);
   // thresholds, threshold_liks, bucket_sums, bucket_errs, extra_sums,
-  // extra_tie_cts
-  new_buf = realloc(mitmp->thresholds, 6 * (new_capacity + 1) * sizeof(double));
+  // extra_tie_cts, comp_bucket_sums, near_more_sums, comp_sub_sums
+  new_buf = realloc(mitmp->thresholds, 9 * (new_capacity + 1) * sizeof(double));
   if (!new_buf) {
     return 1;
   }
@@ -2938,6 +3961,9 @@ static BoolErr FisherMitmGrow(FisherMitm* mitmp) {
   mitmp->bucket_errs = &(mitmp->bucket_sums[new_capacity + 1]);
   mitmp->extra_sums = &(mitmp->bucket_errs[new_capacity + 1]);
   mitmp->extra_tie_cts = &(mitmp->extra_sums[new_capacity + 1]);
+  mitmp->comp_bucket_sums = &(mitmp->extra_tie_cts[new_capacity + 1]);
+  mitmp->near_more_sums = &(mitmp->comp_bucket_sums[new_capacity + 1]);
+  mitmp->comp_sub_sums = &(mitmp->near_more_sums[new_capacity + 1]);
   mitmp->query_capacity = new_capacity;
   return 0;
 }
@@ -2975,6 +4001,9 @@ static void FisherMitmAppend(FisherMitm* mitmp, int64_t key, dd_real lnlik_b, do
 static uint32_t FisherMitmSweepBegin(FisherMitm* mitmp, const FisherMitmQuery* queries, uint32_t query_ct, double base_sum, double base_tie_ct, double* excess_limit_ptr) {
   neumaier_add(queries[0].weight * base_sum, &mitmp->sum, &mitmp->sum_err);
   mitmp->tie_ct += queries[0].weight * base_tie_ct;
+  if (mitmp->track_center) {
+    neumaier_add(queries[0].weight * mitmp->base_center, &mitmp->center_sum, &mitmp->center_sum_err);
+  }
   if (query_ct == 1) {
     return 0;
   }
@@ -2990,6 +4019,11 @@ static uint32_t FisherMitmSweepBegin(FisherMitm* mitmp, const FisherMitmQuery* q
     mitmp->bucket_errs[query_idx] = 0.0;
     mitmp->extra_sums[query_idx] = 0.0;
     mitmp->extra_tie_cts[query_idx] = 0.0;
+    if (mitmp->track_center) {
+      mitmp->comp_bucket_sums[query_idx] = 0.0;
+      mitmp->near_more_sums[query_idx] = 0.0;
+      mitmp->comp_sub_sums[query_idx] = 0.0;
+    }
   }
   mitmp->group_queries = sweep_queries;
   mitmp->group_query_ct = sweep_ct;
@@ -3004,6 +4038,41 @@ static void FisherMitmAddNear(FisherMitm* mitmp, double excess, double lik, uint
   const double* thresholds = mitmp->thresholds;
   const uint32_t query_ct = mitmp->group_query_ct;
   const double excess_hi = excess + kSmallEpsilon;
+  if (mitmp->track_center) {
+    uint32_t hi = lo;
+    while ((hi != query_ct) && (thresholds[hi] <= excess_hi)) {
+      ++hi;
+    }
+    // If the window reaches the last query and the table is more probable
+    // even for it, it's already in group_u.
+    intptr_t last_cmp = 0;
+    uint32_t in_u = 0;
+    if (hi == query_ct) {
+      last_cmp = mitmp->compare_outer(mitmp->table_ctx, FisherMitmBVals(mitmp, &(mitmp->group_queries[query_ct - 1])));
+      in_u = (last_cmp > 0);
+    }
+    for (uint32_t query_idx = lo; query_idx != hi; ++query_idx) {
+      const intptr_t cmp_result = (query_idx + 1 == query_ct)? last_cmp : mitmp->compare_outer(mitmp->table_ctx, FisherMitmBVals(mitmp, &(mitmp->group_queries[query_idx])));
+      if (cmp_result <= 0) {
+        mitmp->extra_sums[query_idx] += lik;
+        if (cmp_result == 0) {
+          mitmp->extra_tie_cts[query_idx] += 1;
+        }
+        if (in_u) {
+          mitmp->comp_sub_sums[query_idx] += lik;
+        }
+      } else if (!in_u) {
+        mitmp->near_more_sums[query_idx] += lik;
+      }
+    }
+    if (hi != query_ct) {
+      neumaier_add(lik, &(mitmp->bucket_sums[hi]), &(mitmp->bucket_errs[hi]));
+    }
+    if (!in_u) {
+      mitmp->comp_bucket_sums[lo] += lik;
+    }
+    return;
+  }
   uint32_t query_idx = lo;
   for (; (query_idx != query_ct) && (thresholds[query_idx] <= excess_hi); ++query_idx) {
     const intptr_t cmp_result = mitmp->compare_outer(mitmp->table_ctx, FisherMitmBVals(mitmp, &(mitmp->group_queries[query_idx])));
@@ -3047,6 +4116,9 @@ static void FisherMitmAddEntry(FisherMitm* mitmp, dd_real excess_ddr) {
   const double lik = ddr_exp_to_double(excess_ddr);
   if (thresholds[lo] > excess + kSmallEpsilon) {
     neumaier_add(lik, &(mitmp->bucket_sums[lo]), &(mitmp->bucket_errs[lo]));
+    if (mitmp->track_center) {
+      mitmp->comp_bucket_sums[lo] += lik;
+    }
     return;
   }
   FisherMitmAddNear(mitmp, excess, lik, lo);
@@ -3082,6 +4154,9 @@ static inline uint32_t FisherMitmAddLik(FisherMitm* mitmp, double lik, uint32_t*
   }
   if (threshold_liks[bucket_idx] > lik * kFisherMitmLikTolHi) {
     neumaier_add(lik, &(mitmp->bucket_sums[bucket_idx]), &(mitmp->bucket_errs[bucket_idx]));
+    if (mitmp->track_center) {
+      mitmp->comp_bucket_sums[bucket_idx] += lik;
+    }
     return 0;
   }
   return 1;
@@ -3124,6 +4199,17 @@ static void FisherMitmSweepEnd(FisherMitm* mitmp, const FisherMitmQuery* queries
     const double scale = queryp->weight * ddr_exp_to_double(ddr_negate(threshold_ddr));
     neumaier_add(scale * cur_sum, &mitmp->sum, &mitmp->sum_err);
     mitmp->tie_ct += queryp->weight * cur_tie_ct;
+  }
+  if (mitmp->track_center) {
+    // comp_bucket_sums[] suffix sums, from the last query down.
+    double suffix_sum = 0.0;
+    for (uint32_t query_idx = sweep_ct; query_idx-- != 0; ) {
+      const FisherMitmQuery* queryp = &(sweep_queries[query_idx]);
+      const double cur_center = (mitmp->group_u + suffix_sum + mitmp->near_more_sums[query_idx]) - mitmp->comp_sub_sums[query_idx];
+      const dd_real threshold_ddr = ddr_sub(lnlik_b1_ddr, queryp->lnlik_b);
+      neumaier_add(queryp->weight * ddr_exp_to_double(ddr_negate(threshold_ddr)) * cur_center, &mitmp->center_sum, &mitmp->center_sum_err);
+      suffix_sum += mitmp->comp_bucket_sums[query_idx];
+    }
   }
 }
 
@@ -3239,6 +4325,7 @@ typedef struct Fisher2xkMitmStruct {
   int32_t* scratch_b;
   double saved_outer_sum;
   double saved_tie_ct;
+  double saved_center_sum;
 } Fisher2xkMitm;
 
 static inline dd_real Fisher2xkColLfacts(Fisher2xkCtx* ctxp, uint32_t col_idx, int32_t x) {
@@ -3417,17 +4504,13 @@ static void Fisher2xkMitmEnum(Fisher2xkCtx* ctxp, uint32_t level, int32_t row1_t
   cur_r1[level] = start_x;
 }
 
-static void Fisher2xkMitmProcessGroup(void* table_ctx, const FisherMitmQuery* queries, uint32_t query_ct) {
-  Fisher2xkMitm* mitmp = S_CAST(Fisher2xkMitm*, table_ctx);
-  Fisher2xkCtx* ctxp = mitmp->ctxp;
+// Sets the outer columns of the current table to the query's, along with the
+// corresponding fixed log-factorial sum (and memo hash).
+static void Fisher2xkMitmSetOuter(Fisher2xkCtx* ctxp, Fisher2xkMitm* mitmp, const FisherMitmQuery* queryp) {
   int32_t* cur_r1 = ctxp->cur_r1;
   const uint32_t a_col_ct = mitmp->a_col_ct;
-  const int32_t row1_tot = S_CAST(int32_t, queries[0].key);
-  memcpy(&(cur_r1[a_col_ct]), FisherMitmBVals(&mitmp->core, &(queries[0])), (ctxp->col_ct - a_col_ct) * sizeof(int32_t));
-  Fisher2xkInitMode(ctxp->col_tots, a_col_ct, ctxp->cum_col_tots[a_col_ct], row1_tot, cur_r1);
-  ctxp->outer_sum = 0.0;
-  ctxp->tie_ct = 0.0;
-  ctxp->fixed_lfact_sums[a_col_ct - 1] = ddr_negate(ddr_add(queries[0].lnlik_b, ctxp->starting_lnprobv_ddr));
+  memcpy(&(cur_r1[a_col_ct]), FisherMitmBVals(&mitmp->core, queryp), (ctxp->col_ct - a_col_ct) * sizeof(int32_t));
+  ctxp->fixed_lfact_sums[a_col_ct - 1] = ddr_negate(ddr_add(queryp->lnlik_b, ctxp->starting_lnprobv_ddr));
   if (ctxp->memo) {
     uint64_t prod_hash = 0;
     for (uint32_t col_idx = a_col_ct; col_idx != ctxp->col_ct; ++col_idx) {
@@ -3435,6 +4518,19 @@ static void Fisher2xkMitmProcessGroup(void* table_ctx, const FisherMitmQuery* qu
     }
     ctxp->fixed_prod_hashes[a_col_ct - 1] = prod_hash;
   }
+}
+
+static void Fisher2xkMitmProcessGroup(void* table_ctx, const FisherMitmQuery* queries, uint32_t query_ct) {
+  Fisher2xkMitm* mitmp = S_CAST(Fisher2xkMitm*, table_ctx);
+  Fisher2xkCtx* ctxp = mitmp->ctxp;
+  int32_t* cur_r1 = ctxp->cur_r1;
+  const uint32_t a_col_ct = mitmp->a_col_ct;
+  const int32_t row1_tot = S_CAST(int32_t, queries[0].key);
+  Fisher2xkMitmSetOuter(ctxp, mitmp, &(queries[0]));
+  Fisher2xkInitMode(ctxp->col_tots, a_col_ct, ctxp->cum_col_tots[a_col_ct], row1_tot, cur_r1);
+  ctxp->outer_sum = 0.0;
+  ctxp->tie_ct = 0.0;
+  ctxp->center_sum = 0.0;
   // ctxp->mitm must be temporarily cleared, so this doesn't just record the
   // query again.
   ctxp->mitm = nullptr;
@@ -3445,12 +4541,35 @@ static void Fisher2xkMitmProcessGroup(void* table_ctx, const FisherMitmQuery* qu
   }
   const double base_sum = ctxp->outer_sum;
   const double base_tie_ct = ctxp->tie_ct;
+  FisherMitm* corep = &mitmp->core;
+  corep->track_center = ctxp->track_center;
+  if (ctxp->track_center) {
+    corep->base_center = ctxp->center_sum;
+    if (query_ct > 1) {
+      // Center-tracked base recursion at the last query (see
+      // FisherMitm.group_u).  The inner subproblem, and so its mode, only
+      // depends on the key.
+      const FisherMitmQuery* last_queryp = &(queries[query_ct - 1]);
+      Fisher2xkMitmSetOuter(ctxp, mitmp, last_queryp);
+      ctxp->outer_sum = 0.0;
+      ctxp->tie_ct = 0.0;
+      ctxp->center_sum = 0.0;
+      ctxp->mitm = nullptr;
+      Fisher2xkLevel(ctxp, a_col_ct - 1, row1_tot);
+      ctxp->mitm = mitmp;
+      if (ctxp->aborted) {
+        return;
+      }
+      corep->group_u = ddr_exp_to_double(ddr_sub(queries[0].lnlik_b, last_queryp->lnlik_b)) * ctxp->center_sum;
+      Fisher2xkMitmSetOuter(ctxp, mitmp, &(queries[0]));
+    }
+  }
   double excess_limit;
-  if (!FisherMitmSweepBegin(&mitmp->core, queries, query_ct, base_sum, base_tie_ct, &excess_limit)) {
+  if (!FisherMitmSweepBegin(corep, queries, query_ct, base_sum, base_tie_ct, &excess_limit)) {
     return;
   }
   Fisher2xkMitmEnum(ctxp, a_col_ct - 1, row1_tot, queries[0].lnlik_b, excess_limit);
-  FisherMitmSweepEnd(&mitmp->core, queries, base_sum, base_tie_ct);
+  FisherMitmSweepEnd(corep, queries, base_sum, base_tie_ct);
 }
 
 static intptr_t Fisher2xkMitmCompareOuter(void* table_ctx, const int32_t* b_vals) {
@@ -3488,6 +4607,7 @@ static void Fisher2xkMitmSaveState(void* table_ctx) {
   memcpy(mitmp->saved_cur_r1, ctxp->cur_r1, ctxp->col_ct * sizeof(int32_t));
   mitmp->saved_outer_sum = ctxp->outer_sum;
   mitmp->saved_tie_ct = ctxp->tie_ct;
+  mitmp->saved_center_sum = ctxp->center_sum;
 }
 
 static void Fisher2xkMitmRestoreState(void* table_ctx) {
@@ -3496,6 +4616,7 @@ static void Fisher2xkMitmRestoreState(void* table_ctx) {
   memcpy(ctxp->cur_r1, mitmp->saved_cur_r1, ctxp->col_ct * sizeof(int32_t));
   ctxp->outer_sum = mitmp->saved_outer_sum;
   ctxp->tie_ct = mitmp->saved_tie_ct;
+  ctxp->center_sum = mitmp->saved_center_sum;
 }
 
 // On entry, cur_r1[0..level] must be the mode of the 2x(level+1) subproblem
@@ -3547,8 +4668,10 @@ static uint32_t Fisher2xkLevelInner(Fisher2xkCtx* ctxp, uint32_t level, int32_t 
         } else {
           const double saved_outer_sum = ctxp->outer_sum;
           const double saved_tie_ct = ctxp->tie_ct;
+          const double saved_center_sum = ctxp->center_sum;
           ctxp->outer_sum = 0.0;
           ctxp->tie_ct = 0.0;
+          ctxp->center_sum = 0.0;
           Fisher2xkMitm* mitmp = ctxp->mitm;
           double saved_weight = 0.0;
           if (mitmp) {
@@ -3561,6 +4684,7 @@ static uint32_t Fisher2xkLevelInner(Fisher2xkCtx* ctxp, uint32_t level, int32_t 
           }
           ctxp->outer_sum = saved_outer_sum + weight * ctxp->outer_sum;
           ctxp->tie_ct = saved_tie_ct + weight * ctxp->tie_ct;
+          ctxp->center_sum = saved_center_sum + weight * ctxp->center_sum;
         }
       }
       if (ctxp->aborted) {
@@ -3606,9 +4730,12 @@ static uint32_t Fisher2xkLevelInner(Fisher2xkCtx* ctxp, uint32_t level, int32_t 
 // already doing).
 static uint32_t Fisher2xkLevelSubsum(Fisher2xkCtx* ctxp, uint32_t level, int32_t row1_tot) {
   const double saved_outer_sum = ctxp->outer_sum;
+  const double saved_center_sum = ctxp->center_sum;
   ctxp->outer_sum = 0.0;
+  ctxp->center_sum = 0.0;
   const uint32_t status = Fisher2xkLevelInner(ctxp, level, row1_tot);
   ctxp->outer_sum += saved_outer_sum;
+  ctxp->center_sum += saved_center_sum;
   return status;
 }
 
@@ -3663,6 +4790,7 @@ static uint32_t Fisher2xkLevel(Fisher2xkCtx* ctxp, uint32_t level, int32_t row1_
   if (entryp) {
     ctxp->outer_sum += entryp->sum_incr;
     ctxp->tie_ct += entryp->tie_incr;
+    ctxp->center_sum += entryp->center_incr;
     return entryp->status;
   }
   if (ctxp->work > ctxp->work_budget) {
@@ -3671,15 +4799,18 @@ static uint32_t Fisher2xkLevel(Fisher2xkCtx* ctxp, uint32_t level, int32_t row1_
   }
   const double saved_outer_sum = ctxp->outer_sum;
   const double saved_tie_ct = ctxp->tie_ct;
+  const double saved_center_sum = ctxp->center_sum;
   ctxp->outer_sum = 0.0;
   ctxp->tie_ct = 0.0;
+  ctxp->center_sum = 0.0;
   const uint32_t status = Fisher2xkLevelInner(ctxp, level, row1_tot);
   if (ctxp->aborted) {
     return kFisher2xkNonempty;
   }
-  FisherMemoInsert(memop, state, prod_hash, fixed_lfact_sum_ddr, status, ctxp->outer_sum, ctxp->tie_ct);
+  FisherMemoInsert(memop, state, prod_hash, fixed_lfact_sum_ddr, status, ctxp->outer_sum, ctxp->tie_ct, ctxp->center_sum);
   ctxp->outer_sum += saved_outer_sum;
   ctxp->tie_ct += saved_tie_ct;
+  ctxp->center_sum += saved_center_sum;
   return status;
 }
 
@@ -3753,8 +4884,107 @@ static uint32_t Fisher2xkMitmSplit(const int32_t* col_tots, uint32_t col_ct, int
   return best_hh;
 }
 
-double Fisher2xkLnP(const int32_t* obs, uint32_t col_ct, uint32_t midp, double ln_p_cutoff) {
-  return Fisher2xkLnPEx(obs, col_ct, midp, ln_p_cutoff, kFisherNetDefaultMemLimit, nullptr, nullptr);
+// ---- 1 - p for p-values close to 1 ----
+//
+// log(p) computed as log(sum) has poor relative accuracy when p is close to
+// 1: the main pass's p has up to ~16 ULPs of relative error (Dec 2026, on
+// 2xk/3xk search and network paths alike), and log(p) turns that into an
+// absolute error, measured in ulps of log(p), which grow small as p -> 1.
+// With refine set, Fisher2xkLnPImpl(), Fisher3xkLnPImpl() and the network
+// therefore also accumulate 1 - p during the main pass (see
+// Fisher2xkCtx.center_sum), and return log1p(-(1 - p)) when log(p) is above
+// this.  Below it, ulp(log(p)) >= 2^-54, so 16 ULPs of relative error in p
+// is at most 64 ULPs of log(p); the next binade up would allow 128.
+static const double kFisherRefineMinLnP = -0.25;
+
+// Tracking 1 - p isn't free: in Dec 2026 timings on tables with small
+// p-values it cost up to ~2x on 3x3/3x4 tables with large totals, and ~25% on
+// 2x4/2x6.  So with refine == 1, the 2xk/3xk searches and the network only
+// track it when the chi-square approximation of the p-value (likelihood-ratio
+// statistic) exceeds this; if the main pass's log-p-value is above
+// kFisherRefineMinLnP anyway, they rerun with refine == 2, which always
+// tracks.  On 1661 calibration tables (2x4-5x5), the approximation was
+// within 0.95-1.01x of p for 90% of the tables with total >= 300, so this
+// threshold skips the tracking for most tables with p ~= 0.5, while large
+// tables with p > exp(-1/4) stay above it: the 181 tables (of 569 with
+// p > exp(-1/4)) that were rerun all had totals of at most 40, which makes
+// reruns cheap, and no table with total >= 100 and p > exp(-1/4) had an
+// approximation below 0.7.
+static const double kFisherTrackMinApproxP = 0.65;
+
+// Chi-square approximation of the p-value of an r x c table (row-major), from
+// the likelihood-ratio statistic G, with (nonempty rows - 1) * (nonempty
+// columns - 1) degrees of freedom.  Uses the Wilson-Hilferty approximation of
+// the chi-square tail, which is plenty for a cost decision.
+static double FisherRxcApproxP(const int32_t* obs, uint32_t row_ct, uint32_t col_ct) {
+  // G/2 = sum(o ln o) - sum(r ln r) - sum(c ln c) + N ln N.
+  double tot = 0.0;
+  double half_g = 0.0;
+  uint32_t nz_row_ct = 0;
+  for (uint32_t row_idx = 0; row_idx != row_ct; ++row_idx) {
+    double row_tot = 0.0;
+    for (uint32_t col_idx = 0; col_idx != col_ct; ++col_idx) {
+      const double oo = obs[row_idx * col_ct + col_idx];
+      if (oo != 0.0) {
+        half_g += oo * log(oo);
+        row_tot += oo;
+      }
+    }
+    if (row_tot != 0.0) {
+      ++nz_row_ct;
+      half_g -= row_tot * log(row_tot);
+      tot += row_tot;
+    }
+  }
+  uint32_t nz_col_ct = 0;
+  for (uint32_t col_idx = 0; col_idx != col_ct; ++col_idx) {
+    double col_tot = 0.0;
+    for (uint32_t row_idx = 0; row_idx != row_ct; ++row_idx) {
+      col_tot += obs[row_idx * col_ct + col_idx];
+    }
+    if (col_tot != 0.0) {
+      ++nz_col_ct;
+      half_g -= col_tot * log(col_tot);
+    }
+  }
+  if (tot != 0.0) {
+    half_g += tot * log(tot);
+  }
+  if ((nz_row_ct < 2) || (nz_col_ct < 2) || (half_g <= 0.0)) {
+    return 1.0;
+  }
+  const double df = S_CAST(double, (nz_row_ct - 1) * (nz_col_ct - 1));
+  const double vv = 2.0 / (9.0 * df);
+  const double zz = (cbrt(2.0 * half_g / df) - (1.0 - vv)) / sqrt(vv);
+  return 0.5 * erfc(zz * (1.0 / sqrt(2.0)));
+}
+
+// Whether to track 1 - p in the main pass, given refine (0, 1, or 2 as
+// described above).
+static uint32_t FisherTrackComplement(const int32_t* obs, uint32_t row_ct, uint32_t col_ct, uint32_t refine) {
+  if (refine != 1) {
+    return refine != 0;
+  }
+  return FisherRxcApproxP(obs, row_ct, col_ct) > kFisherTrackMinApproxP;
+}
+
+// FisherNetworkLnP(), with its complement tracking gated as described above.
+static double FisherNetworkLnPGated(const int32_t* obs, uint32_t row_ct, uint32_t col_ct, uint32_t midp, uint32_t refine, uint64_t mem_limit_bytes, FisherCheckFn check_fn, void* check_arg, uint32_t* status_out) {
+  const uint32_t track = FisherTrackComplement(obs, row_ct, col_ct, refine);
+  const double lnp = FisherNetworkLnP(obs, row_ct, col_ct, midp, track, mem_limit_bytes, check_fn, check_arg, status_out);
+  if (refine && (!track) && (*status_out == kFisherNetOk) && (lnp > kFisherRefineMinLnP)) {
+    uint32_t rerun_status;
+    const double rerun_lnp = FisherNetworkLnP(obs, row_ct, col_ct, midp, 1, mem_limit_bytes, check_fn, check_arg, &rerun_status);
+    if (rerun_status == kFisherNetOk) {
+      return rerun_lnp;
+    }
+    // (If the rerun ran out of memory, keep the main pass's result.)
+    if (rerun_status == kFisherNetCanceled) {
+      *status_out = kFisherNetCanceled;
+      return S_CAST(double, NAN);
+    }
+  }
+  return lnp;
 }
 
 // The network algorithm (fisher_network.cc) is skipped when the mode's
@@ -3764,12 +4994,12 @@ double Fisher2xkLnP(const int32_t* obs, uint32_t col_ct, uint32_t midp, double l
 // directly.
 static const double kFisher3xkNetMinModeLnlik = 0.5;
 
-// Fisher3xkLnPEx() also skips it when the table total is at least this.
+// Fisher3xkLnPImpl() also skips it when the table total is at least this.
 // (The outward search handles huge totals well, while the network would need
 // large log-factorial tables.)
 static const int32_t kFisher3xkNetMaxTot = 1 << 20;
 
-// Fisher2xkLnPEx() tries the network algorithm when there are at least
+// Fisher2xkLnPImpl() tries the network algorithm when there are at least
 // kFisher2xkNetMinCols nonempty columns and the table total is at most
 // min(kFisher2xkNetMaxTotPerCol * columns, kFisher2xkNetMaxTot) (and the mode
 // check above passes).  In Nov 2026 calibration runs (429 2x4-2x32 tables,
@@ -3785,7 +5015,8 @@ static const uint32_t kFisher2xkNetMinCols = 8;
 static const int32_t kFisher2xkNetMaxTotPerCol = 25;
 static const int32_t kFisher2xkNetMaxTot = 288;
 
-double Fisher2xkLnPEx(const int32_t* obs, uint32_t col_ct, uint32_t midp, double ln_p_cutoff, uint64_t mem_limit_bytes, FisherCheckFn check_fn, void* check_arg) {
+// Returns ln(p); refine is as for Fisher23LnPImpl().
+static double Fisher2xkLnPImpl(const int32_t* obs, uint32_t col_ct, uint32_t midp, uint32_t refine, double ln_p_cutoff, uint64_t mem_limit_bytes, FisherCheckFn check_fn, void* check_arg) {
   uint32_t nz_col_ct = 0;
   for (uint32_t col_idx = 0; col_idx != col_ct; ++col_idx) {
     nz_col_ct += (obs[col_idx] + obs[col_ct + col_idx] != 0);
@@ -3801,9 +5032,9 @@ double Fisher2xkLnPEx(const int32_t* obs, uint32_t col_ct, uint32_t midp, double
       }
     }
     if (nz_col_ct == 3) {
-      return Fisher23LnP(small_obs[0], small_obs[1], small_obs[2], small_obs[3], small_obs[4], small_obs[5], midp);
+      return Fisher23LnPImpl(small_obs[0], small_obs[1], small_obs[2], small_obs[3], small_obs[4], small_obs[5], midp, refine);
     }
-    return Fisher22TwoSidedP(small_obs[0], small_obs[1], small_obs[3], small_obs[4], midp, 1);
+    return Fisher22LnPRefine(small_obs[0], small_obs[1], small_obs[3], small_obs[4], midp, refine);
   }
   const uint32_t raw_col_ct = col_ct;
   col_ct = nz_col_ct;
@@ -3864,6 +5095,8 @@ double Fisher2xkLnPEx(const int32_t* obs, uint32_t col_ct, uint32_t midp, double
   ctx.full_cell_ct = 0;
   ctx.outer_sum = 0.0;
   ctx.tie_ct = 0.0;
+  ctx.track_center = FisherTrackComplement(obs, 2, col_ct, refine);
+  ctx.center_sum = 0.0;
   ctx.mitm = nullptr;
   ctx.memo = nullptr;
   ctx.fixed_lfact_sums = nullptr;
@@ -3941,7 +5174,8 @@ double Fisher2xkLnPEx(const int32_t* obs, uint32_t col_ct, uint32_t midp, double
         net_obs[col_ct + col_idx] = col_tots[col_idx] - obs_r1[col_idx];
       }
       uint32_t net_status;
-      const double net_lnp = FisherNetworkLnP(net_obs, 2, col_ct, midp, mem_limit_bytes, check_fn, check_arg, &net_status);
+      // (With refine, the network tracks 1 - p itself.)
+      const double net_lnp = FisherNetworkLnPGated(net_obs, 2, col_ct, midp, refine, mem_limit_bytes, check_fn, check_arg, &net_status);
       free(net_obs);
       if ((net_status == kFisherNetOk) || (net_status == kFisherNetCanceled)) {
         LfactCacheCleanup(&lfact_cache);
@@ -4032,6 +5266,7 @@ double Fisher2xkLnPEx(const int32_t* obs, uint32_t col_ct, uint32_t midp, double
       ctx.work_budget = ~0LLU;
       ctx.outer_sum = 0.0;
       ctx.tie_ct = 0.0;
+      ctx.center_sum = 0.0;
       Fisher2xkInitMode(col_tots, col_ct, tot, row1_tot, cur_r1);
     }
   } else if (!run_mitm) {
@@ -4074,6 +5309,7 @@ double Fisher2xkLnPEx(const int32_t* obs, uint32_t col_ct, uint32_t midp, double
     const uint32_t nomem = mitm.core.nomem;
     ctx.outer_sum += mitm.core.sum + mitm.core.sum_err;
     ctx.tie_ct += mitm.core.tie_ct;
+    ctx.center_sum += mitm.core.center_sum + mitm.core.center_sum_err;
     FisherMitmCleanup(&mitm.core);
     free(mitm_mode_cache);
     if (unlikely(nomem)) {
@@ -4091,8 +5327,8 @@ double Fisher2xkLnPEx(const int32_t* obs, uint32_t col_ct, uint32_t midp, double
     FisherMemoCleanup(&memo);
   }
   free(memo_alloc);
-  LfactCacheCleanup(&lfact_cache);
   if (ctx.cancelled) {
+    LfactCacheCleanup(&lfact_cache);
     free(alloc_base);
     return S_CAST(double, NAN);
   }
@@ -4105,11 +5341,24 @@ double Fisher2xkLnPEx(const int32_t* obs, uint32_t col_ct, uint32_t midp, double
       result = log1p(-0.5 * Fisher2xkModeCt(col_tots, col_ct, cur_r1) * exp(starting_lnprob));
     }
   } else {
+    const double main_lnp = log(ctx.outer_sum) + starting_lnprob;
+    if (refine && (!ctx.track_center) && (main_lnp > kFisherRefineMinLnP)) {
+      // The chi-square estimate of p was too low: rerun, tracking 1 - p.
+      LfactCacheCleanup(&lfact_cache);
+      free(alloc_base);
+      return Fisher2xkLnPImpl(obs, col_ct, midp, 2, ln_p_cutoff, mem_limit_bytes, check_fn, check_arg);
+    }
+    if (ctx.track_center && (main_lnp > kFisherRefineMinLnP)) {
+      // 1 - p was tracked during the main pass.
+      LfactCacheCleanup(&lfact_cache);
+      free(alloc_base);
+      return log1p(-(ctx.center_sum + (midp? (0.5 * ctx.tie_ct) : 0.0)) * ddr_exp(ddr_add(lnprobf_ddr, ctx.starting_lnprobv_ddr)).x[0]);
+    }
     if (midp) {
       ctx.outer_sum -= ctx.tie_ct * 0.5;
     }
     result = log(ctx.outer_sum) + starting_lnprob;
-    // Unlike in Fisher23LnP(), we can't round values within 2^{-35} of zero
+    // Unlike in Fisher23LnPImpl(), we can't round values within 2^{-35} of zero
     // down to zero here.  Some table is strictly more probable than the
     // observed table, so the true p-value is at most 1 - (probability of the
     // mode), and with many columns the mode's probability can be far below
@@ -4120,11 +5369,12 @@ double Fisher2xkLnPEx(const int32_t* obs, uint32_t col_ct, uint32_t midp, double
       result = 0.0;
     }
   }
+  LfactCacheCleanup(&lfact_cache);
   free(alloc_base);
   return result;
 }
 
-// 3xk generalization of Fisher2xkLnP().
+// 3xk generalization of Fisher2xkLnPImpl().
 //
 // Each column j >= 1 contributes two levels of recursion: first over its
 // row-1 entry (the "A" level), then over its row-2 entry (the "B" level).  Row
@@ -4200,6 +5450,9 @@ typedef struct Fisher3xkCtxStruct {
   uint32_t aborted;
   uint32_t cancelled;
   FisherCheck check;
+  // See Fisher2xkCtx.
+  uint32_t track_center;
+  double center_sum;
 } Fisher3xkCtx;
 
 // See Fisher2xkCancelCheck().
@@ -4692,6 +5945,8 @@ static uint32_t Fisher33Base(Fisher3xkCtx* ctxp) {
   view.full_cell_ct = 3 * col_ct;
   view.outer_sum = ctxp->outer_sum;
   view.tie_ct = ctxp->tie_ct;
+  view.track_center = ctxp->track_center;
+  view.center_sum = 0.0;
   view.mitm = nullptr;
   view.work = 0;
   view.memo = nullptr;
@@ -4705,6 +5960,7 @@ static uint32_t Fisher33Base(Fisher3xkCtx* ctxp) {
   const uint32_t status = Fisher2xkLevel2(&view, ctxp->col_tots[0]);
   ctxp->outer_sum = view.outer_sum;
   ctxp->tie_ct = view.tie_ct;
+  ctxp->center_sum += view.center_sum;
   ctxp->work += 4 + view.work;
   return status;
 }
@@ -4735,6 +5991,7 @@ typedef struct Fisher3xkMitmStruct {
   int32_t* b_buf;
   double saved_outer_sum;
   double saved_tie_ct;
+  double saved_center_sum;
 } Fisher3xkMitm;
 
 // Exact comparison of the current table's likelihood with the observed
@@ -5015,16 +6272,11 @@ static void Fisher3xkMitmEnum(Fisher3xkCtx* ctxp, int32_t lvl, dd_real lnlik_b1_
   memcpy(cur, saved, table_size * sizeof(int32_t));
 }
 
-static void Fisher3xkMitmProcessGroup(void* table_ctx, const FisherMitmQuery* queries, uint32_t query_ct) {
-  Fisher3xkMitm* mitmp = S_CAST(Fisher3xkMitm*, table_ctx);
-  Fisher3xkCtx* ctxp = mitmp->ctxp;
+// Loads the query's outer cells, along with the memo's fixed log-factorial
+// sum and hash.
+static void Fisher3xkMitmSetOuter(Fisher3xkCtx* ctxp, Fisher3xkMitm* mitmp, const FisherMitmQuery* queryp) {
   const uint32_t a_col_ct = mitmp->a_col_ct;
-  const int64_t key = queries[0].key;
-  const int64_t key_mult = ctxp->row_tots[1] + 1;
-  Fisher3xkMitmLoadOuter(ctxp, a_col_ct, FisherMitmBVals(&mitmp->core, &(queries[0])));
-  Fisher3xkMitmInitInnerMode(ctxp, a_col_ct, S_CAST(int32_t, key / key_mult), S_CAST(int32_t, key % key_mult));
-  ctxp->outer_sum = 0.0;
-  ctxp->tie_ct = 0.0;
+  Fisher3xkMitmLoadOuter(ctxp, a_col_ct, FisherMitmBVals(&mitmp->core, queryp));
   if (ctxp->memo) {
     const uint32_t col_ct = ctxp->col_ct;
     ctxp->fixed_lfact_sums[3 * (a_col_ct - 1)] = Fisher3xkLfactSum(ctxp, a_col_ct, col_ct);
@@ -5036,6 +6288,21 @@ static void Fisher3xkMitmProcessGroup(void* table_ctx, const FisherMitmQuery* qu
     }
     ctxp->fixed_prod_hashes[3 * (a_col_ct - 1)] = prod_hash;
   }
+}
+
+static void Fisher3xkMitmProcessGroup(void* table_ctx, const FisherMitmQuery* queries, uint32_t query_ct) {
+  Fisher3xkMitm* mitmp = S_CAST(Fisher3xkMitm*, table_ctx);
+  Fisher3xkCtx* ctxp = mitmp->ctxp;
+  const uint32_t a_col_ct = mitmp->a_col_ct;
+  const int64_t key = queries[0].key;
+  const int64_t key_mult = ctxp->row_tots[1] + 1;
+  const int32_t s0 = S_CAST(int32_t, key / key_mult);
+  const int32_t s1 = S_CAST(int32_t, key % key_mult);
+  Fisher3xkMitmSetOuter(ctxp, mitmp, &(queries[0]));
+  Fisher3xkMitmInitInnerMode(ctxp, a_col_ct, s0, s1);
+  ctxp->outer_sum = 0.0;
+  ctxp->tie_ct = 0.0;
+  ctxp->center_sum = 0.0;
   ctxp->mitm = nullptr;
   Fisher3xkLevel(ctxp, 3 * (a_col_ct - 1));
   ctxp->mitm = mitmp;
@@ -5044,12 +6311,35 @@ static void Fisher3xkMitmProcessGroup(void* table_ctx, const FisherMitmQuery* qu
   }
   const double base_sum = ctxp->outer_sum;
   const double base_tie_ct = ctxp->tie_ct;
+  FisherMitm* corep = &mitmp->core;
+  corep->track_center = ctxp->track_center;
+  if (ctxp->track_center) {
+    // See Fisher2xkMitmProcessGroup().
+    corep->base_center = ctxp->center_sum;
+    if (query_ct > 1) {
+      const FisherMitmQuery* last_queryp = &(queries[query_ct - 1]);
+      Fisher3xkMitmSetOuter(ctxp, mitmp, last_queryp);
+      Fisher3xkMitmInitInnerMode(ctxp, a_col_ct, s0, s1);
+      ctxp->outer_sum = 0.0;
+      ctxp->tie_ct = 0.0;
+      ctxp->center_sum = 0.0;
+      ctxp->mitm = nullptr;
+      Fisher3xkLevel(ctxp, 3 * (a_col_ct - 1));
+      ctxp->mitm = mitmp;
+      if (ctxp->aborted) {
+        return;
+      }
+      corep->group_u = ddr_exp_to_double(ddr_sub(queries[0].lnlik_b, last_queryp->lnlik_b)) * ctxp->center_sum;
+      Fisher3xkMitmSetOuter(ctxp, mitmp, &(queries[0]));
+      Fisher3xkMitmInitInnerMode(ctxp, a_col_ct, s0, s1);
+    }
+  }
   double excess_limit;
-  if (!FisherMitmSweepBegin(&mitmp->core, queries, query_ct, base_sum, base_tie_ct, &excess_limit)) {
+  if (!FisherMitmSweepBegin(corep, queries, query_ct, base_sum, base_tie_ct, &excess_limit)) {
     return;
   }
   Fisher3xkMitmEnum(ctxp, 3 * (a_col_ct - 1), queries[0].lnlik_b, excess_limit);
-  FisherMitmSweepEnd(&mitmp->core, queries, base_sum, base_tie_ct);
+  FisherMitmSweepEnd(corep, queries, base_sum, base_tie_ct);
 }
 
 static intptr_t Fisher3xkMitmCompareOuter(void* table_ctx, const int32_t* b_vals) {
@@ -5085,6 +6375,7 @@ static void Fisher3xkMitmSaveState(void* table_ctx) {
   memcpy(mitmp->saved_cur, ctxp->cur, 3 * ctxp->col_ct * sizeof(int32_t));
   mitmp->saved_outer_sum = ctxp->outer_sum;
   mitmp->saved_tie_ct = ctxp->tie_ct;
+  mitmp->saved_center_sum = ctxp->center_sum;
 }
 
 static void Fisher3xkMitmRestoreState(void* table_ctx) {
@@ -5093,6 +6384,7 @@ static void Fisher3xkMitmRestoreState(void* table_ctx) {
   memcpy(ctxp->cur, mitmp->saved_cur, 3 * ctxp->col_ct * sizeof(int32_t));
   ctxp->outer_sum = mitmp->saved_outer_sum;
   ctxp->tie_ct = mitmp->saved_tie_ct;
+  ctxp->center_sum = mitmp->saved_center_sum;
 }
 
 // Approximate cost of a 3xk outer query, relative to an inner enumeration
@@ -5218,9 +6510,12 @@ static uint32_t Fisher3xkLevelInner(Fisher3xkCtx* ctxp, int32_t lvl) {
 // See Fisher2xkLevelSubsum().
 static uint32_t Fisher3xkLevelSubsum(Fisher3xkCtx* ctxp, int32_t lvl) {
   const double saved_outer_sum = ctxp->outer_sum;
+  const double saved_center_sum = ctxp->center_sum;
   ctxp->outer_sum = 0.0;
+  ctxp->center_sum = 0.0;
   const uint32_t status = Fisher3xkLevelInner(ctxp, lvl);
   ctxp->outer_sum += saved_outer_sum;
+  ctxp->center_sum += saved_center_sum;
   return status;
 }
 
@@ -5303,6 +6598,7 @@ static uint32_t Fisher3xkLevel(Fisher3xkCtx* ctxp, int32_t lvl) {
   if (entryp) {
     ctxp->outer_sum += entryp->sum_incr;
     ctxp->tie_ct += entryp->tie_incr;
+    ctxp->center_sum += entryp->center_incr;
     return entryp->status;
   }
   if (ctxp->work > ctxp->work_budget) {
@@ -5311,24 +6607,23 @@ static uint32_t Fisher3xkLevel(Fisher3xkCtx* ctxp, int32_t lvl) {
   }
   const double saved_outer_sum = ctxp->outer_sum;
   const double saved_tie_ct = ctxp->tie_ct;
+  const double saved_center_sum = ctxp->center_sum;
   ctxp->outer_sum = 0.0;
   ctxp->tie_ct = 0.0;
+  ctxp->center_sum = 0.0;
   const uint32_t status = Fisher3xkLevelInner(ctxp, lvl);
   if (ctxp->aborted) {
     return kFisher2xkNonempty;
   }
-  FisherMemoInsert(memop, state, prod_hash, fixed_lfact_sum_ddr, status, ctxp->outer_sum, ctxp->tie_ct);
+  FisherMemoInsert(memop, state, prod_hash, fixed_lfact_sum_ddr, status, ctxp->outer_sum, ctxp->tie_ct, ctxp->center_sum);
   ctxp->outer_sum += saved_outer_sum;
   ctxp->tie_ct += saved_tie_ct;
+  ctxp->center_sum += saved_center_sum;
   return status;
 }
 
-double Fisher3xkLnP(const int32_t* obs, uint32_t col_ct, uint32_t midp, double ln_p_cutoff) {
-  return Fisher3xkLnPEx(obs, col_ct, midp, ln_p_cutoff, kFisherNetDefaultMemLimit, nullptr, nullptr);
-}
-
-
-double Fisher3xkLnPEx(const int32_t* obs, uint32_t col_ct, uint32_t midp, double ln_p_cutoff, uint64_t mem_limit_bytes, FisherCheckFn check_fn, void* check_arg) {
+// Returns ln(p); refine is as for Fisher23LnPImpl().
+static double Fisher3xkLnPImpl(const int32_t* obs, uint32_t col_ct, uint32_t midp, uint32_t refine, double ln_p_cutoff, uint64_t mem_limit_bytes, FisherCheckFn check_fn, void* check_arg) {
   int64_t row_tots_i64[3] = {0, 0, 0};
   uint32_t nz_col_ct = 0;
   for (uint32_t col_idx = 0; col_idx != col_ct; ++col_idx) {
@@ -5351,7 +6646,7 @@ double Fisher3xkLnPEx(const int32_t* obs, uint32_t col_ct, uint32_t midp, double
       const uint32_t row_b = (row_idx == 2)? 1 : 2;
       memcpy(two_row_obs, &(obs[row_a * col_ct]), col_ct * sizeof(int32_t));
       memcpy(&(two_row_obs[col_ct]), &(obs[row_b * col_ct]), col_ct * sizeof(int32_t));
-      const double result = Fisher2xkLnPEx(two_row_obs, col_ct, midp, ln_p_cutoff, mem_limit_bytes, check_fn, check_arg);
+      const double result = Fisher2xkLnPImpl(two_row_obs, col_ct, midp, refine, ln_p_cutoff, mem_limit_bytes, check_fn, check_arg);
       free(two_row_obs);
       return result;
     }
@@ -5368,7 +6663,7 @@ double Fisher3xkLnPEx(const int32_t* obs, uint32_t col_ct, uint32_t midp, double
         ++write_idx;
       }
     }
-    return Fisher2xkLnPEx(transposed, 3, midp, ln_p_cutoff, mem_limit_bytes, check_fn, check_arg);
+    return Fisher2xkLnPImpl(transposed, 3, midp, refine, ln_p_cutoff, mem_limit_bytes, check_fn, check_arg);
   }
   const uint32_t raw_col_ct = col_ct;
   col_ct = nz_col_ct;
@@ -5438,6 +6733,10 @@ double Fisher3xkLnPEx(const int32_t* obs, uint32_t col_ct, uint32_t midp, double
   ctx.memo = nullptr;
   ctx.outer_sum = 0.0;
   ctx.tie_ct = 0.0;
+  ctx.center_sum = 0.0;
+  ctx.track_center = FisherTrackComplement(obs, 3, col_ct, refine);
+  ctx.fixed_lfact_sums = nullptr;
+  ctx.fixed_prod_hashes = nullptr;
   for (uintptr_t cell_idx = 0; cell_idx != table_size; ++cell_idx) {
     lfact_args_buf[cell_idx] = obs_sorted[cell_idx];
   }
@@ -5457,7 +6756,7 @@ double Fisher3xkLnPEx(const int32_t* obs, uint32_t col_ct, uint32_t midp, double
   const double starting_lnprob =
     ddr_add(lnprobf_ddr, ctx.starting_lnprobv_ddr).x[0];
   {
-    // See Fisher2xkLnP().  The row-1 and row-2 entries of all columns but
+    // See Fisher2xkLnPImpl().  The row-1 and row-2 entries of all columns but
     // one determine the table.
     double ln_table_ct = 0.0;
     double max_ln_range = 0.0;
@@ -5508,7 +6807,8 @@ double Fisher3xkLnPEx(const int32_t* obs, uint32_t col_ct, uint32_t midp, double
     // Try the network algorithm first.  On memory limit, unsupported totals,
     // or an unresolvable near-tie, fall through to the outward search.
     uint32_t net_status;
-    const double net_lnp = FisherNetworkLnP(obs_sorted, 3, col_ct, midp, mem_limit_bytes, check_fn, check_arg, &net_status);
+    // (With refine, the network tracks 1 - p itself.)
+    const double net_lnp = FisherNetworkLnPGated(obs_sorted, 3, col_ct, midp, refine, mem_limit_bytes, check_fn, check_arg, &net_status);
     if ((net_status == kFisherNetOk) || (net_status == kFisherNetCanceled)) {
       LfactCacheCleanup(&lfact_cache);
       free(alloc_base);
@@ -5600,7 +6900,7 @@ double Fisher3xkLnPEx(const int32_t* obs, uint32_t col_ct, uint32_t midp, double
     race_memo = (large_col_ct <= kFisher3xkMemoMaxLargeCols) || (3 * large_col_ct < col_ct);
   }
   if (race_memo) {
-    // See Fisher2xkLnP().
+    // See Fisher2xkLnPImpl().
     memcpy(mitm.saved_cur, cur, table_size * sizeof(int32_t));
     ctx.work_budget = S_CAST(uint64_t, MAXV(kFisher3xkMemoBudgetMult * exp(MINV(mitm_ln_cost, 50.0)), kFisher3xkMemoMinBudget));
     status = Fisher3xkLevel(&ctx, 3 * (col_ct - 1));
@@ -5611,6 +6911,7 @@ double Fisher3xkLnPEx(const int32_t* obs, uint32_t col_ct, uint32_t midp, double
       ctx.work_budget = ~0LLU;
       ctx.outer_sum = 0.0;
       ctx.tie_ct = 0.0;
+      ctx.center_sum = 0.0;
       memcpy(cur, mitm.saved_cur, table_size * sizeof(int32_t));
     }
   } else if (!run_mitm) {
@@ -5627,6 +6928,7 @@ double Fisher3xkLnPEx(const int32_t* obs, uint32_t col_ct, uint32_t midp, double
       ctx.mitm = nullptr;
       nomem = mitm.core.nomem;
       ctx.outer_sum += mitm.core.sum + mitm.core.sum_err;
+    ctx.center_sum += mitm.core.center_sum + mitm.core.center_sum_err;
       ctx.tie_ct += mitm.core.tie_ct;
     }
     FisherMitmCleanup(&mitm.core);
@@ -5649,9 +6951,11 @@ double Fisher3xkLnPEx(const int32_t* obs, uint32_t col_ct, uint32_t midp, double
     FisherMemoCleanup(&memo);
     free(memo_fixed_lfact_sums);
     free(memo_fixed_prod_hashes);
+    ctx.fixed_lfact_sums = nullptr;
+    ctx.fixed_prod_hashes = nullptr;
   }
-  LfactCacheCleanup(&lfact_cache);
   if (ctx.cancelled) {
+    LfactCacheCleanup(&lfact_cache);
     free(alloc_base);
     free(view_alloc);
     return S_CAST(double, NAN);
@@ -5664,25 +6968,41 @@ double Fisher3xkLnPEx(const int32_t* obs, uint32_t col_ct, uint32_t midp, double
       result = log1p(-0.5 * Fisher3xkModeCt(&ctx, INT32_MAX) * exp(starting_lnprob));
     }
   } else {
-    if (midp) {
-      ctx.outer_sum -= ctx.tie_ct * 0.5;
+    const double main_tie_ct = ctx.tie_ct;
+    const double main_lnp = log(ctx.outer_sum) + starting_lnprob;
+    if (refine && (!ctx.track_center) && (main_lnp > kFisherRefineMinLnP)) {
+      // The chi-square estimate of p was too low: rerun, tracking 1 - p.
+      LfactCacheCleanup(&lfact_cache);
+      free(alloc_base);
+      free(view_alloc);
+      return Fisher3xkLnPImpl(obs, col_ct, midp, 2, ln_p_cutoff, mem_limit_bytes, check_fn, check_arg);
     }
-    result = log(ctx.outer_sum) + starting_lnprob;
-    // See Fisher2xkLnP().
-    if (result > 0.0) {
-      result = 0.0;
+    double center_rel = S_CAST(double, NAN);
+    if (ctx.track_center && (main_lnp > kFisherRefineMinLnP)) {
+      // 1 - p was tracked during the main pass.
+      center_rel = ctx.center_sum;
+    }
+    if (center_rel == center_rel) {
+      result = log1p(-(center_rel + (midp? (0.5 * main_tie_ct) : 0.0)) * ddr_exp(ddr_add(lnprobf_ddr, ctx.starting_lnprobv_ddr)).x[0]);
+    } else {
+      if (midp) {
+        ctx.outer_sum -= main_tie_ct * 0.5;
+      }
+      result = log(ctx.outer_sum) + starting_lnprob;
+      // See Fisher2xkLnPImpl().
+      if (result > 0.0) {
+        result = 0.0;
+      }
     }
   }
+  LfactCacheCleanup(&lfact_cache);
   free(alloc_base);
   free(view_alloc);
   return result;
 }
 
-double Fisher33LnP(const int32_t* obs, uint32_t midp, double ln_p_cutoff) {
-  return Fisher3xkLnP(obs, 3, midp, ln_p_cutoff);
-}
-
-double FisherRxcLnPEx(const int32_t* obs, uint32_t row_ct, uint32_t col_ct, uint32_t midp, double ln_p_cutoff, uint64_t mem_limit_bytes, FisherCheckFn check_fn, void* check_arg, uint32_t* status_out) {
+// Returns ln(p); refine is as for Fisher23LnPImpl().
+static double FisherRxcLnPImpl(const int32_t* obs, uint32_t row_ct, uint32_t col_ct, uint32_t midp, uint32_t refine, double ln_p_cutoff, uint64_t mem_limit_bytes, FisherCheckFn check_fn, void* check_arg, uint32_t* status_out) {
   *status_out = kFisherRxcOk;
   int64_t* tots;
   if (unlikely(pgl_malloc((row_ct + col_ct) * sizeof(int64_t), &tots))) {
@@ -5751,7 +7071,7 @@ double FisherRxcLnPEx(const int32_t* obs, uint32_t row_ct, uint32_t col_ct, uint
   if (out_cols < 2) {
     // At most one nonempty cell: the observed table is the only one.  Defer to
     // the 2x2 code for the [mid]p-value convention.
-    result = Fisher22TwoSidedP(out_cols? compact[0] : 0, 0, 0, 0, midp, 1);
+    result = Fisher22LnPRefine(out_cols? compact[0] : 0, 0, 0, 0, midp, refine);
   } else if (out_rows <= 2) {
     if (out_rows < 2) {
       for (uint32_t col_idx = 0; col_idx != out_cols; ++col_idx) {
@@ -5759,15 +7079,15 @@ double FisherRxcLnPEx(const int32_t* obs, uint32_t row_ct, uint32_t col_ct, uint
       }
     }
     if (out_cols == 2) {
-      result = Fisher22TwoSidedP(compact[0], compact[1], compact[2], compact[3], midp, 1);
+      result = Fisher22LnPRefine(compact[0], compact[1], compact[2], compact[3], midp, refine);
     } else {
-      result = Fisher2xkLnPEx(compact, out_cols, midp, ln_p_cutoff, mem_limit_bytes, check_fn, check_arg);
+      result = Fisher2xkLnPImpl(compact, out_cols, midp, refine, ln_p_cutoff, mem_limit_bytes, check_fn, check_arg);
     }
     if (result != result) {
       *status_out = kFisherRxcFailed;
     }
   } else if (out_rows == 3) {
-    result = Fisher3xkLnPEx(compact, out_cols, midp, ln_p_cutoff, mem_limit_bytes, check_fn, check_arg);
+    result = Fisher3xkLnPImpl(compact, out_cols, midp, refine, ln_p_cutoff, mem_limit_bytes, check_fn, check_arg);
     if (result != result) {
       *status_out = kFisherRxcFailed;
     }
@@ -5778,7 +7098,7 @@ double FisherRxcLnPEx(const int32_t* obs, uint32_t row_ct, uint32_t col_ct, uint
     result = S_CAST(double, NAN);
     uint32_t done = 0;
     if (ln_p_cutoff > -DBL_MAX) {
-      // Cheap upper bound, as in Fisher2xkLnP(): ln(observed table
+      // Cheap upper bound, as in Fisher2xkLnPImpl(): ln(observed table
       // probability) + ln(bound on the number of tables with these margins),
       // the latter from the (out_rows-1) x (out_cols-1) free cells.
       const uintptr_t cell_ct = S_CAST(uintptr_t, out_rows) * out_cols;
@@ -5825,7 +7145,7 @@ double FisherRxcLnPEx(const int32_t* obs, uint32_t row_ct, uint32_t col_ct, uint
     }
     if (!done) {
       uint32_t net_status;
-      result = FisherNetworkLnP(compact, out_rows, out_cols, midp, mem_limit_bytes, check_fn, check_arg, &net_status);
+      result = FisherNetworkLnPGated(compact, out_rows, out_cols, midp, refine, mem_limit_bytes, check_fn, check_arg, &net_status);
       if (net_status == kFisherNetMemLimit) {
         *status_out = kFisherRxcMemLimit;
       } else if (net_status == kFisherNetUnsupported) {
@@ -5837,6 +7157,44 @@ double FisherRxcLnPEx(const int32_t* obs, uint32_t row_ct, uint32_t col_ct, uint
   }
   free(compact);
   return result;
+}
+
+// ---- Public entry points: p-values, or ln(p) when logp is set ----
+//
+// The *LnPImpl() functions compute ln(p).  With logp unset, ln(p) for p near
+// 1 doesn't need good relative accuracy, so its (sometimes expensive)
+// refinement is skipped.
+
+double Fisher23P(int32_t obs_m11, int32_t obs_m12, int32_t obs_m13, int32_t obs_m21, int32_t obs_m22, int32_t obs_m23, uint32_t midp, uint32_t logp) {
+  const double ln_p = Fisher23LnPImpl(obs_m11, obs_m12, obs_m13, obs_m21, obs_m22, obs_m23, midp, logp);
+  return logp? ln_p : exp(ln_p);
+}
+
+double Fisher2xkPEx(const int32_t* obs, uint32_t col_ct, uint32_t midp, uint32_t logp, double ln_p_cutoff, uint64_t mem_limit_bytes, FisherCheckFn check_fn, void* check_arg) {
+  const double ln_p = Fisher2xkLnPImpl(obs, col_ct, midp, (logp != 0), ln_p_cutoff, mem_limit_bytes, check_fn, check_arg);
+  return logp? ln_p : exp(ln_p);
+}
+
+double Fisher2xkP(const int32_t* obs, uint32_t col_ct, uint32_t midp, uint32_t logp, double ln_p_cutoff) {
+  return Fisher2xkPEx(obs, col_ct, midp, logp, ln_p_cutoff, kFisherNetDefaultMemLimit, nullptr, nullptr);
+}
+
+double Fisher3xkPEx(const int32_t* obs, uint32_t col_ct, uint32_t midp, uint32_t logp, double ln_p_cutoff, uint64_t mem_limit_bytes, FisherCheckFn check_fn, void* check_arg) {
+  const double ln_p = Fisher3xkLnPImpl(obs, col_ct, midp, (logp != 0), ln_p_cutoff, mem_limit_bytes, check_fn, check_arg);
+  return logp? ln_p : exp(ln_p);
+}
+
+double Fisher3xkP(const int32_t* obs, uint32_t col_ct, uint32_t midp, uint32_t logp, double ln_p_cutoff) {
+  return Fisher3xkPEx(obs, col_ct, midp, logp, ln_p_cutoff, kFisherNetDefaultMemLimit, nullptr, nullptr);
+}
+
+double Fisher33P(const int32_t* obs, uint32_t midp, uint32_t logp, double ln_p_cutoff) {
+  return Fisher3xkP(obs, 3, midp, logp, ln_p_cutoff);
+}
+
+double FisherRxcPEx(const int32_t* obs, uint32_t row_ct, uint32_t col_ct, uint32_t midp, uint32_t logp, double ln_p_cutoff, uint64_t mem_limit_bytes, FisherCheckFn check_fn, void* check_arg, uint32_t* status_out) {
+  const double ln_p = FisherRxcLnPImpl(obs, row_ct, col_ct, midp, (logp != 0), ln_p_cutoff, mem_limit_bytes, check_fn, check_arg, status_out);
+  return logp? ln_p : exp(ln_p);
 }
 
 #ifdef __cplusplus

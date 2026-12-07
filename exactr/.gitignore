@@ -1,0 +1,7 @@
+.Rhistory
+.Rproj.user
+config.status
+exactr.Rproj
+autom4te.cache/
+src/Makevars
+src/libSTATS.a

@@ -16,6 +16,7 @@
 #include <math.h>
 
 #include "hypergeom_detail.h"
+#include "hypergeom_uniform.h"
 #include "plink2_float.h"
 #include "plink2_highprec.h"
 #include "special_func.h"
@@ -125,6 +126,147 @@ static inline double join_log_and_nonlog_dbl(double lnprob, double mult, uint32_
   return exp(lnprob + 64 * kLn2) * mult * k2m64;
 }
 
+// PhyperApprox() uses the double-precision uniform expansion
+// (HypergeomUniformApproxTail()) when it is accurate and predicted to be
+// faster than summation.  Costs are in ns (Apple M2 Pro, December 2026).
+// Summation: ~1.27 ns per step, and the step count predicted below is ~10%
+// high, so ~1.15 ns per predicted term; plus a fixed cost that depends on
+// the path: ~40 ns when both sides of the mode are summed, ~70 ns when only
+// one tail is summed after a hypergeom_ln_prob_dbl() evaluation, and
+// ~1.6 us (left tail) or ~2.1 us (right tail) with hypergeom_ln_prob_d().
+// The expansion, end to end: ~280 ns (J = 1), ~360 ns (J = 2); with the
+// centre scheme ~530 ns (J = 1), ~840 ns (J = 2, 4 nodes) or ~1140 ns
+// (J = 2, 6 nodes, V < 1e6).
+#ifndef PHYPER_APPROX_SUM_TERM_COST
+#  define PHYPER_APPROX_SUM_TERM_COST 1.15
+#endif
+#ifndef PHYPER_APPROX_SUM_FIXED_COST
+#  define PHYPER_APPROX_SUM_FIXED_COST 40.0
+#endif
+static const double kPhyperApproxSumDblLnprobCost = 70.0;
+static const double kPhyperApproxSumLeftDdrLnprobCost = 1600.0;
+static const double kPhyperApproxSumRightDdrLnprobCost = 2100.0;
+static const double kPhyperApproxUniformCost[3] = {0.0, 280.0, 360.0};
+static const double kPhyperApproxUniformCenterCost[3] = {0.0, 530.0, 840.0};
+static const double kPhyperApproxUniformCenter6Cost = 1140.0;
+
+// Returns 1 or 2 if PhyperApprox() should use HypergeomUniformApproxTail()
+// with that order for P(X <= m11), and 0 otherwise.
+static uint32_t PhyperApproxUniformOrder(double m11, double m12, double m21, double m22, uint32_t logp) {
+  if ((m12 == 0) || (m21 == 0)) {
+    return 0;
+  }
+  // Cells shifted by the midpoint correction.
+  const double aa = m11 + 0.5;
+  const double bb = m12 - 0.5;
+  const double cc = m21 - 0.5;
+  const double dd = m22 + 0.5;
+  const double vv = 1.0 / (1.0 / aa + 1.0 / bb + 1.0 / cc + 1.0 / dd);
+  if (vv < HYPERGEOM_UNIFORM_APPROX_J2_MIN_V) {
+    return 0;
+  }
+  const double mxx = aa + bb + cc + dd;
+  const double dev = m11 * m22 - m12 * m21 + 0.5 * mxx;
+  // Distance from the mean (of the unshifted table), in units of x.
+  const double dist = (dev - 0.5 * mxx) / mxx;
+  const double variance = hypergeom_variance_approx(m11, m12, m21, m22);
+  if ((!logp) && (dev > 0)) {
+    // If the upper tail is far below 2^{-54}, the result rounds to 1, and the
+    // summation code's early exit is much cheaper.  Since t increases with
+    // x, with dt/dx = 1/V,
+    //   w^2/2 = h(delta) >= delta^2 / (2 V_max),  delta = dev/N,
+    // where 1/V >= 4/K + 4/(N-K), 4/n + 4/(N-n).  h > 40 implies an upper
+    // tail < 2^{-57}.
+    const double v_max = 0.25 * MINV((m11 + m12) * ((m21 + m22) / mxx), (m11 + m21) * ((m12 + m22) / mxx));
+    const double delta = dev / mxx;
+    if (delta * delta > 80.0 * v_max) {
+      return 0;
+    }
+    // Tighter: P(X > m11) <= pmf(m11) r / (1 - r), with r the first
+    // rightward likelihood ratio (ratios decrease to the right).
+    if (dist * dist > 25.0 * variance) {
+      const double rr = m12 * m21 / ((m11 + 1) * (m22 + 1));
+      if (hypergeom_ln_prob_dbl(m11, m12, m21, m22) + log(rr / (1 - rr)) < -57 * kLn2) {
+        return 0;
+      }
+    }
+  }
+  const double tt = log1p(dev / (bb * cc));
+  const double abs_t = fabs(tt);
+  // Predicted length of a double-precision tail sum.
+  const double tail_terms = 76.2 / (sqrt(tt * tt + 76.2 / vv) + abs_t);
+  if (tail_terms <= HYPERGEOM_UNIFORM_APPROX_MIN_TAIL_TERMS) {
+    return 0;
+  }
+  const uint32_t order = (vv >= HYPERGEOM_UNIFORM_APPROX_J1_MIN_V)? 1 : 2;
+  // Summation cost, mirroring the branches of PhyperApprox(): the observed
+  // tail alone when at least 2 sigma right of the mean (right-tail-only
+  // mode) or far enough left that the mode-normalized sum would overflow;
+  // otherwise also from the observed table across the mode and through
+  // the other tail.
+  // The one-sided paths start with a log-probability evaluation: double
+  // precision for the right tail, except with logp beyond
+  // kPhyperApproxDblLnprobMaxZ2; double precision for the left tail iff
+  // logp.  (PhyperApproxGetRtailMode()'s other exceptions only apply to
+  // smaller variances, or to tables whose p-value rounds to 1, handled
+  // above.)
+  double sum_terms = tail_terms;
+  double sum_fixed_cost = PHYPER_APPROX_SUM_FIXED_COST;
+  if (dev > 0) {
+    if (dist * dist >= kPhyperApproxRtailOnlyMinZ * kPhyperApproxRtailOnlyMinZ * variance) {
+      sum_fixed_cost = (logp && (dist * dist >= kPhyperApproxDblLnprobMaxZ2 * variance))? kPhyperApproxSumRightDdrLnprobCost : kPhyperApproxSumDblLnprobCost;
+    } else {
+      sum_terms += fabs(dist) + sqrt(76.2 * vv);
+    }
+  } else {
+    if (-dist * abs_t >= 656) {
+      sum_fixed_cost = logp? kPhyperApproxSumDblLnprobCost : kPhyperApproxSumLeftDdrLnprobCost;
+    } else {
+      sum_terms += fabs(dist) + sqrt(76.2 * vv);
+    }
+  }
+  const double sum_cost = sum_fixed_cost + PHYPER_APPROX_SUM_TERM_COST * sum_terms;
+  // |w| ~ |t| sqrt(V); the centre scheme is used for |w| < 3.5.
+  double uniform_cost;
+  if (abs_t * sqrt(vv) >= 3.5) {
+    uniform_cost = kPhyperApproxUniformCost[order];
+  } else if ((order == 1) || (vv >= 1e6)) {
+    uniform_cost = kPhyperApproxUniformCenterCost[order];
+  } else {
+    uniform_cost = kPhyperApproxUniformCenter6Cost;
+  }
+  return (sum_cost > uniform_cost)? order : 0;
+}
+
+// P(X <= m11) - (midp? pmf(m11)/2 : 0), or its log, via the double-precision
+// uniform expansion.
+static double PhyperApproxUniform(double m11, double m12, double m21, double m22, uint32_t order, int32_t midp, uint32_t logp) {
+  double ln_scale;
+  double ln_scale_lo;
+  double mant;
+  const uint32_t is_upper = HypergeomUniformApproxTail(m11, m12, m21, m22, order, &ln_scale, &ln_scale_lo, &mant);
+  // far tail = mant * exp(ln_scale + ln_scale_lo)
+  mant += mant * ln_scale_lo;
+  // half_pmf_rel = (pmf(m11)/2) / exp(ln_scale).  pmf(m11) <= far tail when
+  // is_upper is false, and far tail <~ 1/2 otherwise, so this can't
+  // overflow.
+  double half_pmf_rel = 0.0;
+  if (midp) {
+    // (The difference must be formed in dd: both terms can be ~-700.)
+    half_pmf_rel = 0.5 * exp(ddr_subd(hypergeom_ln_prob_d(m11, m12, m21, m22), ln_scale).x[0]);
+  }
+  if (!is_upper) {
+    const double scaled = mant - half_pmf_rel;
+    if (logp) {
+      return ln_scale + log(scaled);
+    }
+    return join_log_and_nonlog_dbl(ln_scale, scaled, 0);
+  }
+  // 1 - (upper tail P(X > m11) + pmf(m11)/2)
+  const double qq = join_log_and_nonlog_dbl(ln_scale, mant + half_pmf_rel, 0);
+  return logp? log1p(-qq) : (1 - qq);
+}
+
 // obs_m11 + obs_m12 + obs_m21 + obs_m22 assumed to be <2^52.  (I'll keep the
 // old Fisher's 2x2 exact test variable names since they're relatively
 // self-explanatory, and scipy and R don't agree on hypergeometric-distribution
@@ -156,6 +298,12 @@ double PhyperApprox(int64_t obs_m11, int64_t obs_m12, int64_t obs_m21, int64_t o
   double m12 = obs_m12;
   double m21 = obs_m21;
   double m22 = obs_m22;
+  {
+    const uint32_t uniform_order = PhyperApproxUniformOrder(m11, m12, m21, m22, logp);
+    if (uniform_order) {
+      return PhyperApproxUniform(m11, m12, m21, m22, uniform_order, midp, logp);
+    }
+  }
   if (m11 * m22 >= m12 * m21) {
     // We're at or to the right of the mode.
     // Start by computing an upper bound on the right-sum, and then iterating
@@ -354,6 +502,74 @@ double PhyperApprox(int64_t obs_m11, int64_t obs_m12, int64_t obs_m21, int64_t o
 #endif
 static const double kPhyperRtailOnlyMinVariance = PHYPER_RTAIL_ONLY_MIN_VARIANCE;
 
+// Phyper() uses the uniform asymptotic expansion (hypergeom_uniform.h) instead
+// of summation when the expansion is accurate and predicted to be faster.
+// Costs are in units of Phyper() dd_real summation steps (~16.5 ns each on
+// Apple M-series, plus ~1.5 us of fixed overhead): J = 2 takes ~2.6 us,
+// J = 3 ~4.0 us, J = 4 ~6.2 us, and the J = 2 and J = 3 centre schemes
+// (|w| < w_crit) ~12.5 and ~20.5 us.
+#ifndef PHYPER_UNIFORM_J2_COST
+#  define PHYPER_UNIFORM_J2_COST 100.0
+#endif
+#ifndef PHYPER_UNIFORM_J3_COST
+#  define PHYPER_UNIFORM_J3_COST 175.0
+#endif
+#ifndef PHYPER_UNIFORM_J4_COST
+// (Measured end-to-end crossover; summation in the J = 4 band is cheaper per
+// step than the average.)
+#  define PHYPER_UNIFORM_J4_COST 500.0
+#endif
+#ifndef PHYPER_UNIFORM_J2_CENTER_COST
+#  define PHYPER_UNIFORM_J2_CENTER_COST 700.0
+#endif
+#ifndef PHYPER_UNIFORM_J3_CENTER_COST
+#  define PHYPER_UNIFORM_J3_CENTER_COST 1200.0
+#endif
+static const double kPhyperUniformCost[5] = {0, 0, PHYPER_UNIFORM_J2_COST, PHYPER_UNIFORM_J3_COST, PHYPER_UNIFORM_J4_COST};
+static const double kPhyperUniformCenterCost[4] = {0, 0, PHYPER_UNIFORM_J2_CENTER_COST, PHYPER_UNIFORM_J3_CENTER_COST};
+
+// Returns the expansion order to use for P(X <= m11), or 0 if summation
+// should be used instead.  both_sides indicates whether the summation
+// alternative sums both sides of the distribution (left_sum / (left_sum +
+// right_sum)), or just the tail.  Assumes m12, m21 >= 1.
+static uint32_t PhyperUniformOrder(double m11, double m12, double m21, double m22, uint32_t both_sides) {
+  double tail_terms;
+  double abs_t;
+  double vv;
+  uint32_t near_center;
+  const uint32_t order = HypergeomUniformOrder(m11, m12, m21, m22, &tail_terms, &abs_t, &vv, &near_center);
+  if (!order) {
+    return 0;
+  }
+  double sum_cost = tail_terms;
+  if (both_sides) {
+    // Also sums from the observed table across the mode, and then the other
+    // tail.
+    const double mxx = m11 + m12 + m21 + m22;
+    const double dev = m11 * m22 - m12 * m21 + 0.5 * mxx;
+    sum_cost += fabs(dev) / mxx + sqrt(97.0 * vv);
+  }
+  const double uniform_cost = near_center? kPhyperUniformCenterCost[order] : kPhyperUniformCost[order];
+  return (sum_cost > uniform_cost)? order : 0;
+}
+
+static double PhyperUniform(double m11, double m12, double m21, double m22, uint32_t order, uint32_t logp) {
+  uint32_t is_upper;
+  const dd_real ln_tail_ddr = HypergeomUniformLnTail(m11, m12, m21, m22, order, &is_upper, nullptr);
+  if (!is_upper) {
+    if (logp) {
+      return ln_tail_ddr.x[0];
+    }
+    // Scaled to round correctly when the result is subnormal.
+    return ddr_to_double_unscale128(ddr_exp(ddr_add(ln_tail_ddr, _ddr_128log2)));
+  }
+  // The upper tail is at most ~1/2.
+  if (!logp) {
+    return -ddr_subd(ddr_exp(ln_tail_ddr), 1.0).x[0];
+  }
+  return ddr_log1p_negexp(ln_tail_ddr);
+}
+
 // Assumes parameters are nonnegative, and add up to less than 2^52.  Aims for
 // <1 ULP relative error.
 double Phyper(int64_t obs_m11, int64_t obs_m12, int64_t obs_m21, int64_t obs_m22, uint32_t logp) {
@@ -401,6 +617,14 @@ double Phyper(int64_t obs_m11, int64_t obs_m12, int64_t obs_m21, int64_t obs_m22
       // error.
       if (ln_r_upper_bound < (logp? (-1022.0625 * kLn2) : (-54.0625 * kLn2))) {
         return logp? 0.0 : 1.0;
+      }
+      {
+        // (Pass the observed table; m11..m22 now hold the first right-tail
+        // table.)
+        const uint32_t uniform_order = PhyperUniformOrder(obs_m11, obs_m12, obs_m21, obs_m22, 0);
+        if (uniform_order) {
+          return PhyperUniform(obs_m11, obs_m12, obs_m21, obs_m22, uniform_order, logp);
+        }
       }
       dd_real lik_ddr = ddr_maked(1.0);
       dd_real right_sum_ddr = lik_ddr;
@@ -541,7 +765,14 @@ double Phyper(int64_t obs_m11, int64_t obs_m12, int64_t obs_m21, int64_t obs_m22
   const double mx2 = obs_m12 + obs_m22;
   const double mxx = m1x + m2x;
   const double modal_m22 = m2x * mx2 / mxx;
-  if ((first_inward_mult <= 1) || ((modal_m22 - m22) * log(first_inward_mult) < 656)) {
+  const uint32_t sum_both_sides = (first_inward_mult <= 1) || ((modal_m22 - m22) * log(first_inward_mult) < 656);
+  {
+    const uint32_t uniform_order = PhyperUniformOrder(m11, m12, m21, m22, sum_both_sides);
+    if (uniform_order) {
+      return PhyperUniform(m11, m12, m21, m22, uniform_order, logp);
+    }
+  }
+  if (sum_both_sides) {
     dd_real lik_ddr = ddr_maked(1.0);
     dd_real right_sum_ddr = ddr_maked(0.0);
     if (m21 > 0) {
@@ -650,6 +881,381 @@ double Phyper(int64_t obs_m11, int64_t obs_m12, int64_t obs_m21, int64_t obs_m22
   return ddr_exp(ln_prob_ddr).x[0];
 }
 
+// ---- Qhyper fast path (uniform expansion) ----
+//
+// Derived and validated by a collaborator; see
+// hypergeom_paper/dev/notes/qhyper.md.
+//
+// 1. Guess, in double precision.  Invert the J = 0 term of the uniform
+//    expansion (Skovgaard's double-saddlepoint formula) in Barndorff-Nielsen
+//    form:
+//      r*(x) := w(x) + log(u(x)/w(x))/w(x) = eta,  eta = Phi^{-1}(p),
+//    for the continuous x = k + 1/2, where w = sign(delta) sqrt(2h), h is the
+//    bd0 sum of the shifted cells, delta = x - Kn/N, and u = delta/sigma (exactly
+//    linear in x).  dw/dx = t/w, where t is the shifted table's log odds
+//    ratio, gives a safeguarded Newton iteration; the guess is ceil(x* - 1/2).
+//    In the expansion regime, the guess was never off by more than 1 in the
+//    collaborator's tests, and was exact everywhere except at targets within
+//    the J = 0 error of a CDF value.
+// 2. Verification with one expansion evaluation plus one pmf.  All values are
+//    kept as dd ratios to the target, so log p far below the double range
+//    works.  A wrong guess is corrected by +-1 steps using exact pmf ratios.
+//
+// The fast path declines (returns -1) whenever the expansion would not be
+// used for the tail at the guess, or anything unusual happens; Qhyper()'s
+// search then runs as before.
+
+static double QhyperPhi1(double v) {
+  // (1+v) log1p(v) - v.
+  if (v == 0.0) {
+    return 0.0;
+  }
+  if (v <= -1.0) {
+    return 1.0;
+  }
+  if ((v > -0.5) && (v <= 1.0)) {
+    // |u| <= 1/3.
+    const double u = v / (2.0 + v);
+    double sum = 0.0;
+    double term = 1.0;
+    for (uint32_t j = 0; j != 200; ++j) {
+      sum += term / S_CAST(double, 2 * ((j + 1) / 2) + 1);
+      if (fabs(term) < 1e-18) {
+        break;
+      }
+      term *= u;
+    }
+    return (2.0 + v) * u * u * sum;
+  }
+  return (1.0 + v) * log1p(v) - v;
+}
+
+// 2(phi1(v) - v^2/2)/v^3 = sum_{j>=3} 2(-1)^j v^{j-3} / (j(j-1)), |v| < 1/4.
+static double QhyperPsi3(double v) {
+  double sum = 0.0;
+  double pw = 1.0;
+  for (uint32_t j = 3; j != 200; ++j) {
+    const double term = ((j & 1)? -2.0 : 2.0) * pw / S_CAST(double, j * (j - 1));
+    sum += term;
+    if (fabs(term) <= 1e-18) {
+      break;
+    }
+    pw *= v;
+  }
+  return sum;
+}
+
+typedef struct QhyperShapeStruct {
+  double m[4];  // cell means
+  double cw[4];  // s_i sigma^2 / m_i^2
+  double mu;
+  double sigma;
+  double min_m;
+  double mxx;
+  double delta_lo;
+  double delta_hi;
+} QhyperShape;
+
+static const double kQhyperSigns[4] = {1.0, -1.0, -1.0, 1.0};
+
+// r*(mu + delta), and dw/dx.
+static void QhyperRstar(const QhyperShape* sp, double delta, double* r_ptr, double* dw_ptr) {
+  double ww;
+  double cc;
+  if ((fabs(delta) < 0.25 * sp->min_m) && (fabs(delta) < sp->sigma)) {
+    // Cancellation-free form near the mean: 2h sigma^2/delta^2 = 1 + g.
+    double gg_coef = 0.0;
+    for (uint32_t i = 0; i != 4; ++i) {
+      gg_coef += sp->cw[i] * QhyperPsi3(kQhyperSigns[i] * delta / sp->m[i]);
+    }
+    const double gg = delta * gg_coef;
+    const double sq = sqrt(1.0 + gg);
+    ww = (delta / sp->sigma) * sq;
+    const double log_ratio = (gg != 0.0)? (log1p(gg) / gg) : 1.0;
+    cc = -(sp->sigma * 0.5) * gg_coef * log_ratio / sq;
+  } else {
+    double hh = 0.0;
+    for (uint32_t i = 0; i != 4; ++i) {
+      hh += sp->m[i] * QhyperPhi1(kQhyperSigns[i] * delta / sp->m[i]);
+    }
+    ww = sqrt(2.0 * hh);
+    if (delta < 0) {
+      ww = -ww;
+    }
+    cc = log((delta / sp->sigma) / ww) / ww;
+  }
+  // Clamp: with sigma << 1 and the support on one side of the mean, c grows
+  // without bound near the edge, and r* stops being monotone.
+  if (cc > 1.0) {
+    cc = 1.0;
+  } else if (cc < -1.0) {
+    cc = -1.0;
+  }
+  *r_ptr = ww + cc;
+  const double aa = sp->m[0] + delta;
+  const double bb = sp->m[1] - delta;
+  const double c2 = sp->m[2] - delta;
+  const double dd = sp->m[3] + delta;
+  double tt;
+  if ((aa <= 0) || (dd <= 0)) {
+    tt = -INFINITY_D;
+  } else if ((bb <= 0) || (c2 <= 0)) {
+    tt = INFINITY_D;
+  } else {
+    tt = 2.0 * asinh(delta * sp->mxx / (2.0 * sqrt(aa * dd) * sqrt(bb * c2)));
+  }
+  *dw_ptr = (ww != 0.0)? (tt / ww) : (1.0 / sp->sigma);
+}
+
+// Returns the smallest-k guess for lower-tail z-score eta.
+static int64_t QhyperGuess(int64_t kk, int64_t nn, int64_t mxx_i, int64_t lo, int64_t hi, double eta) {
+  const int64_t mm = mxx_i - kk;
+  QhyperShape shape;
+  const double mxx = mxx_i;
+  shape.mxx = mxx;
+  shape.m[0] = (S_CAST(double, kk) * S_CAST(double, nn)) / mxx;
+  shape.m[1] = (S_CAST(double, kk) * S_CAST(double, mxx_i - nn)) / mxx;
+  shape.m[2] = (S_CAST(double, mm) * S_CAST(double, nn)) / mxx;
+  shape.m[3] = (S_CAST(double, mm) * S_CAST(double, mxx_i - nn)) / mxx;
+  shape.mu = shape.m[0];
+  const double sigma2 = (S_CAST(double, kk) / mxx) * (S_CAST(double, mm) / mxx) * (S_CAST(double, nn) / mxx) * S_CAST(double, mxx_i - nn);
+  shape.sigma = sqrt(sigma2);
+  shape.min_m = MINV(MINV(shape.m[0], shape.m[1]), MINV(shape.m[2], shape.m[3]));
+  for (uint32_t i = 0; i != 4; ++i) {
+    shape.cw[i] = kQhyperSigns[i] * sigma2 / (shape.m[i] * shape.m[i]);
+  }
+  shape.delta_lo = S_CAST(double, lo) - shape.mu;
+  shape.delta_hi = S_CAST(double, hi) - shape.mu;
+
+  // Safeguarded Newton on r*(mu + delta) - eta, keeping a bracket.
+  const double tol = 1e-9;
+  double bracket_lo = shape.delta_lo;
+  double bracket_hi = shape.delta_hi;
+  uint32_t lo_tested = 0;
+  uint32_t hi_tested = 0;
+  double delta = eta * shape.sigma;
+  if (delta <= shape.delta_lo) {
+    delta = 0.5 * shape.delta_lo;
+  } else if (delta >= shape.delta_hi) {
+    delta = 0.5 * shape.delta_hi;
+  }
+  for (uint32_t iter = 0; iter != 60; ++iter) {
+    double rr;
+    double dw;
+    QhyperRstar(&shape, delta, &rr, &dw);
+    const double ff = rr - eta;
+    if (ff > 0) {
+      bracket_hi = delta;
+    } else {
+      bracket_lo = delta;
+    }
+    if (ff == 0) {
+      break;
+    }
+    const double step = ((dw > 0) && (dw < INFINITY_D))? (ff / dw) : INFINITY_D;
+    double new_delta = delta - step;
+    if ((!((bracket_lo < new_delta) && (new_delta < bracket_hi))) || (!(fabs(new_delta) < INFINITY_D))) {
+      // The step left the bracket.  The first time it leaves the support,
+      // test the edge: the root may lie beyond it.
+      if ((new_delta <= bracket_lo) && (bracket_lo == shape.delta_lo) && (!lo_tested)) {
+        lo_tested = 1;
+        double r_edge;
+        double dw_edge;
+        QhyperRstar(&shape, shape.delta_lo, &r_edge, &dw_edge);
+        if (r_edge >= eta) {
+          return lo;
+        }
+        new_delta = 0.5 * (bracket_lo + delta);
+      } else if ((new_delta >= bracket_hi) && (bracket_hi == shape.delta_hi) && (!hi_tested)) {
+        hi_tested = 1;
+        double r_edge;
+        double dw_edge;
+        QhyperRstar(&shape, shape.delta_hi, &r_edge, &dw_edge);
+        if (r_edge <= eta) {
+          return hi;
+        }
+        new_delta = 0.5 * (bracket_hi + delta);
+      } else {
+        new_delta = 0.5 * (bracket_lo + bracket_hi);
+      }
+    }
+    const double scale = MAXV(1.0, fabs(delta));
+    if ((fabs(new_delta - delta) <= tol * scale) || (bracket_hi - bracket_lo <= tol * scale)) {
+      delta = new_delta;
+      break;
+    }
+    delta = new_delta;
+  }
+  const double kguess = ceil(shape.mu + delta - 0.5);
+  if (!(kguess >= S_CAST(double, lo))) {
+    return lo;
+  }
+  if (kguess >= S_CAST(double, hi)) {
+    return hi;
+  }
+  return S_CAST(int64_t, kguess);
+}
+
+// pmf(j+1)/pmf(j), from exact two_prod numerator and denominator.
+static inline dd_real QhyperRatioUp(int64_t kk, int64_t mm, int64_t nn, int64_t jj) {
+  return ddr_accurate_div(ddr_mul2d(S_CAST(double, kk - jj), S_CAST(double, nn - jj)), ddr_mul2d(S_CAST(double, jj + 1), S_CAST(double, mm - nn + jj + 1)));
+}
+
+static inline uint32_t QhyperLt1(dd_real r_ddr) {
+  return (ddr_subd(r_ddr, 1.0).x[0] < 0);
+}
+
+// Returns -1 to decline.  Same parameters and semantics as Qhyper().
+static int64_t QhyperUniform(dd_real p_or_lnp_ddr, int64_t kk, int64_t mm, int64_t nn, uint32_t logp) {
+  const int64_t mxx_i = kk + mm;
+  const int64_t lo = MAXV(0, nn - mm);
+  const int64_t hi = MINV(nn, kk);
+  if ((hi == lo) || ddr_is_zero(p_or_lnp_ddr) || ((!logp) && ddr_is(p_or_lnp_ddr, 1)) || (logp && (p_or_lnp_ddr.x[0] == -INFINITY_D))) {
+    return -1;
+  }
+  // Cheap rejection: the expansion needs V >= HYPERGEOM_UNIFORM_J4_MIN_V,
+  // and V <= sigma^2.
+  if ((S_CAST(double, kk) / S_CAST(double, mxx_i)) * S_CAST(double, mm) * (S_CAST(double, nn) / S_CAST(double, mxx_i)) * (S_CAST(double, mxx_i - nn) / S_CAST(double, mxx_i)) < HYPERGEOM_UNIFORM_J4_MIN_V) {
+    return -1;
+  }
+  const uint32_t inv = ((!logp) && (p_or_lnp_ddr.x[0] > 0.5)) || (logp && (p_or_lnp_ddr.x[0] > _ddr_log05.x[0]));
+  // Lower semantics (!inv): smallest k with P(X <= k) >= p.
+  // Upper semantics (inv): smallest k with P(X > k) < q, as in Qhyper().
+  // The guess only needs a double-precision log target; the dd one is
+  // computed once we know the expansion will be used.
+  const double phi = p_or_lnp_ddr.x[0];
+  double ln_target_approx;
+  if (!inv) {
+    ln_target_approx = logp? phi : log(phi);
+  } else {
+    ln_target_approx = logp? log(-expm1(phi)) : log1p(-phi);
+  }
+  const double zscore = QuantileToZscoreD(ln_target_approx, 1);
+  {
+    // Cheap rejection of deep tails, before the Newton iteration.  Since t
+    // increases with x, t = 0 at the mean, and dt/dx = 1/V,
+    //   h(delta) <= delta * t(delta)  and  t(delta) >= delta / V_max,
+    // so |t| >= |w| / sqrt(2 V_max).  |w| >= |eta| - 1 (|c| <= 1), and
+    // 1/V >= 4/K + 4/(N-K), 4/n + 4/(N-n) (sum each complementary pair of
+    // cells).  PhyperUniformOrder() requires |t| < 97/(2 * 250) = 0.194; the
+    // 1.25 factor covers the evaluation point's offset from x*.
+    const double mxx = mxx_i;
+    const double v_max = 0.25 * MINV(S_CAST(double, kk) * (S_CAST(double, mm) / mxx), S_CAST(double, nn) * (S_CAST(double, mxx_i - nn) / mxx));
+    if (fabs(zscore) - 1.0 > 1.25 * (97.0 / (2 * HYPERGEOM_UNIFORM_MIN_TAIL_TERMS)) * sqrt(2.0 * v_max)) {
+      return -1;
+    }
+  }
+  int64_t gg = QhyperGuess(kk, nn, mxx_i, lo, hi, inv? -zscore : zscore);
+  // Evaluate P(X <= gg-1) (lower) or P(X > gg) (upper).
+  const int64_t k_eval = inv? gg : (gg - 1);
+  if ((k_eval < lo) || (k_eval >= hi)) {
+    return -1;
+  }
+  const double m11 = k_eval;
+  const double m12 = kk - k_eval;
+  const double m21 = nn - k_eval;
+  const double m22 = mm - nn + k_eval;
+  const uint32_t order = PhyperUniformOrder(m11, m12, m21, m22, 0);
+  if (!order) {
+    return -1;
+  }
+  dd_real ln_target_ddr;
+  if (!inv) {
+    ln_target_ddr = logp? p_or_lnp_ddr : ddr_log(p_or_lnp_ddr);
+  } else {
+    const dd_real q_ddr = logp? ddr_negate(ddr_expm1(p_or_lnp_ddr)) : ddr_negate(ddr_subd(p_or_lnp_ddr, 1.0));
+    ln_target_ddr = ddr_log(q_ddr);
+  }
+  uint32_t is_upper;
+  dd_real ln_tail_ddr = HypergeomUniformLnTail(m11, m12, m21, m22, order, &is_upper, nullptr);
+  if (is_upper != inv) {
+    // The represented tail is at most ~1/2, so its complement is accurate.
+    ln_tail_ddr = ddr_log1p(ddr_negate(ddr_exp(ln_tail_ddr)));
+  }
+  const double gd = gg;
+  const dd_real ln_pmf_ddr = hypergeom_ln_prob_d(gd, kk - gd, nn - gd, mm - nn + gd);
+  const dd_real tail_diff_ddr = ddr_sub(ln_tail_ddr, ln_target_ddr);
+  const dd_real pmf_diff_ddr = ddr_sub(ln_pmf_ddr, ln_target_ddr);
+  if ((!(fabs(tail_diff_ddr.x[0]) <= 40.0)) || (!(fabs(pmf_diff_ddr.x[0]) <= 40.0))) {
+    // Guess far off.
+    return -1;
+  }
+  dd_real tail_ratio_ddr = ddr_exp(tail_diff_ddr);
+  dd_real pmf_ratio_ddr = ddr_exp(pmf_diff_ddr);
+  // Bound on +-1 steps before giving up; never approached in testing.
+  const uint32_t kMaxSteps = 64;
+  if (!inv) {
+    // tail_ratio = C(gg-1)/p, pmf_ratio = pmf(gg)/p.
+    if (!QhyperLt1(tail_ratio_ddr)) {
+      // C(gg-1) >= p: step down with C(gg-2) = C(gg-1) - pmf(gg-1), as long as
+      // that loses at most 3 bits.
+      for (uint32_t step_idx = 0; step_idx != kMaxSteps; ++step_idx) {
+        pmf_ratio_ddr = ddr_accurate_div(pmf_ratio_ddr, QhyperRatioUp(kk, mm, nn, gg - 1));
+        --gg;
+        // tail_ratio is now C(gg)/p >= 1.
+        if (gg == lo) {
+          return lo;
+        }
+        if (pmf_ratio_ddr.x[0] > 0.875 * tail_ratio_ddr.x[0]) {
+          return -1;
+        }
+        tail_ratio_ddr = ddr_sub(tail_ratio_ddr, pmf_ratio_ddr);
+        if (QhyperLt1(tail_ratio_ddr)) {
+          return gg;
+        }
+      }
+      return -1;
+    }
+    tail_ratio_ddr = ddr_add(tail_ratio_ddr, pmf_ratio_ddr);
+    for (uint32_t step_idx = 0; step_idx != kMaxSteps; ++step_idx) {
+      // tail_ratio = C(gg)/p.
+      if (!QhyperLt1(tail_ratio_ddr)) {
+        return gg;
+      }
+      if (gg >= hi) {
+        return hi;
+      }
+      pmf_ratio_ddr = ddr_mul(pmf_ratio_ddr, QhyperRatioUp(kk, mm, nn, gg));
+      ++gg;
+      tail_ratio_ddr = ddr_add(tail_ratio_ddr, pmf_ratio_ddr);
+    }
+    return -1;
+  }
+  // tail_ratio = Q(gg)/q, pmf_ratio = pmf(gg)/q.
+  if (!QhyperLt1(tail_ratio_ddr)) {
+    // Q(gg) >= q: step up with Q(gg+1) = Q(gg) - pmf(gg+1).
+    for (uint32_t step_idx = 0; step_idx != kMaxSteps; ++step_idx) {
+      pmf_ratio_ddr = ddr_mul(pmf_ratio_ddr, QhyperRatioUp(kk, mm, nn, gg));
+      ++gg;
+      if (gg >= hi) {
+        return hi;
+      }
+      if (pmf_ratio_ddr.x[0] > 0.875 * tail_ratio_ddr.x[0]) {
+        return -1;
+      }
+      tail_ratio_ddr = ddr_sub(tail_ratio_ddr, pmf_ratio_ddr);
+      if (QhyperLt1(tail_ratio_ddr)) {
+        return gg;
+      }
+    }
+    return -1;
+  }
+  // Q(gg) < q: walk down while Q(gg-1) = Q(gg) + pmf(gg) < q.
+  for (uint32_t step_idx = 0; step_idx != kMaxSteps; ++step_idx) {
+    if (gg == lo) {
+      return lo;
+    }
+    const dd_real prev_ratio_ddr = ddr_add(tail_ratio_ddr, pmf_ratio_ddr);
+    if (!QhyperLt1(prev_ratio_ddr)) {
+      return gg;
+    }
+    pmf_ratio_ddr = ddr_accurate_div(pmf_ratio_ddr, QhyperRatioUp(kk, mm, nn, gg - 1));
+    --gg;
+    tail_ratio_ddr = prev_ratio_ddr;
+  }
+  return -1;
+}
+
 // Returns smallest 'a' in the distribution support for which cdf(a) >= p.
 // Assumes 0 <= a+b+c+d < 2^52, and should achieve p relative error < 2^{-54}
 // unless a+b+c+d is well over 2^31.  Since fisher22 parameterization doesn't
@@ -659,10 +1265,30 @@ double Phyper(int64_t obs_m11, int64_t obs_m12, int64_t obs_m21, int64_t obs_m22
 // times the value of the least significant bit in p_ddr.x[0]) off of p_ddr,
 // for the goal described above, before calling Qhyper().
 //
-// Probable todo: (except possibly on some very large cases) start with faster
-// lower-accuracy interval-math calculation, and fall back on reliable
-// high-accuracy calculation only when needed.
-int64_t Qhyper(dd_real p_or_lnp_ddr, int64_t ac, int64_t bd, int64_t ab, uint32_t logp) {
+// When the uniform expansion applies at the answer (large variance, not too
+// deep in a tail), QhyperUniform() answers with one expansion evaluation
+// (e.g. ~5 us instead of ~1 ms at N = 1e9).  Otherwise the search below runs.
+// Exact ties are decided by rounding error, except for the symmetric-median
+// case handled below; with QhyperHalfUlp() and a double p, an exact tie
+// requires P(X <= k) to be a dyadic rational with a long expansion, which
+// is only possible for tiny tables.
+static int64_t QhyperLower(dd_real p_or_lnp_ddr, int64_t ac, int64_t bd, int64_t ab, uint32_t logp) {
+  if ((!logp) && ddr_is(p_or_lnp_ddr, 0.5)) {
+    // Exact tie at the median of a symmetric distribution: if 2ac = ac + bd
+    // (X ~ ab - X) or 2ab = ac + bd (X ~ ac - X), with odd reflection
+    // constant c, then P(X <= (c-1)/2) = 1/2 exactly, and rounding error
+    // must not decide the comparison.
+    const int64_t refl = (ac == bd)? ab : ((2 * ab == ac + bd)? ac : -1);
+    if ((refl > 0) && (refl & 1)) {
+      return (refl - 1) / 2;
+    }
+  }
+  {
+    const int64_t fast_result = QhyperUniform(p_or_lnp_ddr, ac, bd, ab, logp);
+    if (fast_result >= 0) {
+      return fast_result;
+    }
+  }
   const int64_t abcd = ac + bd;
   // Normalize so that d's support is of the form [0, max_d], to minimize
   // differences from the earlier functions in this file.  We perform most
@@ -801,6 +1427,12 @@ int64_t Qhyper(dd_real p_or_lnp_ddr, int64_t ac, int64_t bd, int64_t ab, uint32_
     } else if (lnprob_diff > lnprob_diff_min) {
       break;
     } else {
+      // When the (normalised) mode is 0, pmf is non-increasing on
+      // [0, max_d], so m22 == 0 is already the right starting point; the
+      // step below would be 0 (infinite loop) or NaN (ll_deriv == 0).
+      if (modal_dd == 0) {
+        break;
+      }
       const double ll_deriv = log(m12 * m21 / ((m11 + 1) * (m22 + 1)));
       m22 += S_CAST(int64_t, -lnprob_diff / ll_deriv);
     }
@@ -854,6 +1486,359 @@ int64_t Qhyper(dd_real p_or_lnp_ddr, int64_t ac, int64_t bd, int64_t ab, uint32_
     tailsum_ddr = ddr_add(tailsum_ddr, lik_ddr);
   }
   return final_return_incr + S_CAST(int64_t, inv? (m2x - m22) : m22);
+}
+
+int64_t Qhyper(dd_real p_or_lnp_ddr, int64_t ac, int64_t bd, int64_t ab, uint32_t logp, uint32_t upper_tail) {
+  // Boundary targets map to the ends of the support [lo, hi] (lower tail: hi
+  // for p >= 1, lo for p <= 0; upper tail: the reverse).  Handled here since
+  // e.g. 1 - p would otherwise turn p = 1 into a tiny-tail query.
+  const int64_t lo = MAXV(0, ab - bd);
+  const int64_t hi = MINV(ab, ac);
+  // (Compare the full dd_real: a nudged 1 - 2^{-54} has x[0] == 1.)
+  if (logp? (p_or_lnp_ddr.x[0] >= 0.0) : (!ddr_ltd(p_or_lnp_ddr, 1.0))) {
+    return upper_tail? lo : hi;
+  }
+  if (logp? (p_or_lnp_ddr.x[0] == -INFINITY_D) : (p_or_lnp_ddr.x[0] <= 0.0)) {
+    return upper_tail? hi : lo;
+  }
+  if (!upper_tail) {
+    return QhyperLower(p_or_lnp_ddr, ac, bd, ab, logp);
+  }
+  // Smallest k for which P(X > k) <= p.
+  const uint32_t big_target = logp? (p_or_lnp_ddr.x[0] >= _ddr_log05.x[0]) : (p_or_lnp_ddr.x[0] >= 0.5);
+  if (big_target) {
+    // 1 - p < 0.5 is computed accurately here, and P(X > k) <= p <=>
+    // cdf(k) >= 1 - p.
+    if (logp) {
+      p_or_lnp_ddr = ddr_negate(ddr_expm1(p_or_lnp_ddr));
+    } else {
+      p_or_lnp_ddr = ddr_negate(ddr_subd(p_or_lnp_ddr, 1.0));
+    }
+    return QhyperLower(p_or_lnp_ddr, ac, bd, ab, 0);
+  }
+  // Mirror: Y := ab - X is hypergeometric with the column totals swapped, and
+  // P(X > k) = cdf_Y(ab - k - 1).  If j is the smallest value with cdf_Y(j) >=
+  // p (strictly greater, after the caller's upward half-ulp nudge), the answer
+  // is ab - j.  This avoids forming 1 - p, which loses everything when p is
+  // tiny.  An exact tie cdf_Y(j) == p is resolved as if p had been nudged up,
+  // which is what QhyperHalfUlp() does; p == 0.5 is sent to the branch above
+  // so that QhyperLower()'s exact symmetric-median rule stays correct.
+  return ab - QhyperLower(p_or_lnp_ddr, bd, ac, ab, logp);
+}
+
+// ---- Huge tables (PhyperHuge()) ----
+//
+// With N up to 2^901, the cells needn't be representable as doubles (or even
+// as dd_reals: n - k + q can need three doubles), and m11*m22 - m12*m21
+// cancels by up to ~900 bits near the mean.  So:
+// - D = m11*m22 - m12*m21 = q*(m + n) - m*k is computed exactly, as a
+//   floating-point expansion (Shewchuk) of two-prods of the (exact, scaled)
+//   double parameters.  Everything that needs to know where the table is
+//   relative to its mean derives from D; the cells themselves are only used
+//   rounded to dd_real, which costs ~2^{-106} relative per factor.
+// - Products of counts are formed after scaling by 2^{-e}, so they can't
+//   overflow.  (Since all parameters are integers, products of scaled
+//   values are multiples of 2^{-2e}, and e <= 451 keeps those normal.)
+// - The point log-likelihood comes from Loader's saddle-point form, with each
+//   cell's deviation from its mean (+/-D/N) passed to loader_bd0_d(), so it
+//   has ~2^{-100} relative error no matter how far out in the tail it is.
+
+typedef struct PhyperExpansionStruct {
+  double comp[24];  // nonoverlapping, increasing magnitude
+  uint32_t len;
+} PhyperExpansion;
+
+static void PhyperExpansionGrow(double bb, PhyperExpansion* ep) {
+  // Shewchuk's GROW-EXPANSION with zero elimination.
+  double qq = bb;
+  uint32_t hlen = 0;
+  for (uint32_t i = 0; i != ep->len; ++i) {
+    double hh;
+    qq = qd_two_sum(qq, ep->comp[i], &hh);
+    if (hh != 0.0) {
+      ep->comp[hlen++] = hh;
+    }
+  }
+  if ((qq != 0.0) || (!hlen)) {
+    ep->comp[hlen++] = qq;
+  }
+  ep->len = hlen;
+}
+
+static void PhyperExpansionAddProd(double aa, double bb, PhyperExpansion* ep) {
+  double err;
+  const double prod = qd_two_prod(aa, bb, &err);
+  PhyperExpansionGrow(err, ep);
+  PhyperExpansionGrow(prod, ep);
+}
+
+static dd_real PhyperExpansionToDdr(const PhyperExpansion* ep) {
+  // The components don't overlap, so summing them from the smallest up has
+  // no harmful cancellation.
+  dd_real result_ddr = ddr_maked(0.0);
+  for (uint32_t i = 0; i != ep->len; ++i) {
+    result_ddr = ddr_addd(result_ddr, ep->comp[i]);
+  }
+  return result_ddr;
+}
+
+typedef struct PhyperHugeTableStruct {
+  // Cells, rounded to dd_real.
+  dd_real m11;
+  dd_real m12;
+  dd_real m21;
+  dd_real m22;
+  dd_real N;
+  dd_real nc;  // N - k
+  double m;
+  dd_real n;
+  double k;
+  int32_t e;
+  dd_real d_s;  // (m11*m22 - m12*m21) * 2^{-2e}
+  dd_real dev_s;  // (m11*m22 - m12*m21 + N/2) * 2^{-2e}
+  dd_real nc_minus_n;  // N - 2k
+} PhyperHugeTable;
+
+// log P(X = m11), via Loader's saddle-point decomposition:
+//   log(K! M! n! nc! / (N! m11! m12! m21! m22!))
+//   = -sum_cells bd0(cell, mu_cell)
+//     + (stirlerr(K) + stirlerr(M) + stirlerr(n) + stirlerr(nc) - stirlerr(N)
+//        - sum_cells stirlerr(cell))
+//     + (1/2) log(K M n nc / (N prod_cells cell))
+//     + (#margins - 1 - #cells) log(2pi)/2,
+// where K, M are the row totals, n, nc the column totals, mu_cell = (row
+// total)(column total)/N, and zero cells and margins are left out of the
+// last three sums (zero cells contribute bd0(0, mu) = mu to the first).
+static dd_real PhyperHugeLnProb(const PhyperHugeTable* tp) {
+  const dd_real k_over_N_ddr = ddr_accurate_div(ddr_maked(tp->k), tp->N);
+  const dd_real nc_over_N_ddr = ddr_accurate_div(tp->nc, tp->N);
+  // mu_cell, and cell - mu_cell = +/-D/N.
+  const dd_real mu_ddrs[4] = {ddr_muld(k_over_N_ddr, tp->m), ddr_muld(nc_over_N_ddr, tp->m), ddr_mul(k_over_N_ddr, tp->n), ddr_mul(nc_over_N_ddr, tp->n)};
+  const dd_real cell_ddrs[4] = {tp->m11, tp->m12, tp->m21, tp->m22};
+  const dd_real dev_ddr = ddr_mul_pwr2(ddr_accurate_div(tp->d_s, ddr_mul_pwr2(tp->N, ldexp(1.0, -tp->e))), ldexp(1.0, tp->e));
+  dd_real bd0_sum_ddr = ddr_maked(0.0);
+  dd_real stirlerr_sum_ddr = ddr_negate(ddr_stirlerr(tp->N));
+  dd_real log_sum_ddr = ddr_negate(ddr_log(tp->N));
+  double half_log_2pi_mult = -1;
+  const dd_real margin_ddrs[4] = {ddr_maked(tp->m), tp->n, ddr_maked(tp->k), tp->nc};
+  for (uint32_t i = 0; i != 4; ++i) {
+    // A zero margin is only possible with midp at a degenerate distribution.
+    if (!ddr_is_zero(margin_ddrs[i])) {
+      stirlerr_sum_ddr = ddr_add(stirlerr_sum_ddr, ddr_stirlerr(margin_ddrs[i]));
+      log_sum_ddr = ddr_add(log_sum_ddr, ddr_log(margin_ddrs[i]));
+      half_log_2pi_mult += 1;
+    }
+  }
+  for (uint32_t i = 0; i != 4; ++i) {
+    const dd_real cell_ddr = cell_ddrs[i];
+    if (ddr_is_zero(cell_ddr)) {
+      bd0_sum_ddr = ddr_add(bd0_sum_ddr, mu_ddrs[i]);
+      continue;
+    }
+    const dd_real cell_dev_ddr = ((i == 0) || (i == 3))? dev_ddr : ddr_negate(dev_ddr);
+    bd0_sum_ddr = ddr_add(bd0_sum_ddr, loader_bd0_d(cell_ddr, mu_ddrs[i], cell_dev_ddr));
+    stirlerr_sum_ddr = ddr_sub(stirlerr_sum_ddr, ddr_stirlerr(cell_ddr));
+    log_sum_ddr = ddr_sub(log_sum_ddr, ddr_log(cell_ddr));
+    half_log_2pi_mult -= 1;
+  }
+  return ddr_add3(ddr_negate(bd0_sum_ddr), stirlerr_sum_ddr, ddr_add(ddr_mul_pwr2(log_sum_ddr, 0.5), ddr_muld(_ddr_half_log_2pi, half_log_2pi_mult)));
+}
+
+// Returns the expansion order to use, or 0 for summation.  Mirrors
+// PhyperUniformOrder() with both_sides = 0, but takes the shifted log odds
+// ratio from the exact deviation.
+static uint32_t PhyperHugeUniformOrder(const PhyperHugeTable* tp) {
+  const double aa = tp->m11.x[0] + 0.5;
+  const double bb = tp->m12.x[0] - 0.5;
+  const double cc = tp->m21.x[0] - 0.5;
+  const double dd = tp->m22.x[0] + 0.5;
+  if ((bb <= 0) || (cc <= 0)) {
+    return 0;
+  }
+  const double vv = 1.0 / (1.0 / aa + 1.0 / bb + 1.0 / cc + 1.0 / dd);
+  if (!(vv >= HYPERGEOM_UNIFORM_J4_MIN_V)) {
+    return 0;
+  }
+  const uint32_t order = (vv >= HYPERGEOM_UNIFORM_J2_MIN_V)? 2 : ((vv >= HYPERGEOM_UNIFORM_J3_MIN_V)? 3 : 4);
+  const double scale = ldexp(1.0, -tp->e);
+  const double tt = log1p(tp->dev_s.x[0] / ((bb * scale) * (cc * scale)));
+  const double abs_t = fabs(tt);
+  const double tail_terms = 97.0 / (sqrt(tt * tt + 97.0 / vv) + abs_t);
+  if (tail_terms <= HYPERGEOM_UNIFORM_MIN_TAIL_TERMS) {
+    return 0;
+  }
+  const uint32_t near_center = (abs_t * sqrt(vv) < 1.25 * HypergeomUniformWCrit(order));
+  double uniform_cost;
+  if (!near_center) {
+    uniform_cost = kPhyperUniformCost[order];
+  } else {
+    if (order == 4) {
+      return 0;
+    }
+    uniform_cost = kPhyperUniformCenterCost[order];
+  }
+  return (tail_terms > uniform_cost)? order : 0;
+}
+
+// Sum of P(X = j) / P(X = m11) over the lower tail j <= m11 (if !is_upper)
+// or the upper tail j > m11, with the j = m11 term weighted by 1/2 if midp
+// (i.e. included in the upper sum and halved in the lower one).
+static dd_real PhyperHugeTailSum(const PhyperHugeTable* tp, uint32_t is_upper, uint32_t midp) {
+  // Cells that decrease / increase as we step into the tail.
+  const dd_real dec1_ddr = is_upper? tp->m12 : tp->m11;
+  const dd_real dec2_ddr = is_upper? tp->m21 : tp->m22;
+  const dd_real inc1_ddr = is_upper? tp->m11 : tp->m12;
+  const dd_real inc2_ddr = is_upper? tp->m22 : tp->m21;
+  dd_real sum_ddr = ddr_maked(is_upper? (midp? 0.5 : 0.0) : (midp? 0.5 : 1.0));
+  dd_real term_ddr = ddr_maked(1.0);
+  for (double dj = 0; ; dj += 1) {
+    const dd_real numer1_ddr = ddr_addd(dec1_ddr, -dj);
+    const dd_real numer2_ddr = ddr_addd(dec2_ddr, -dj);
+    if ((numer1_ddr.x[0] <= 0) || (numer2_ddr.x[0] <= 0)) {
+      break;
+    }
+    // Ratio of consecutive likelihoods; the two quotients can't overflow.
+    const dd_real ratio_ddr = ddr_mul(ddr_accurate_div(numer1_ddr, ddr_addd(inc1_ddr, dj + 1)), ddr_accurate_div(numer2_ddr, ddr_addd(inc2_ddr, dj + 1)));
+    term_ddr = ddr_mul(term_ddr, ratio_ddr);
+    sum_ddr = ddr_add(sum_ddr, term_ddr);
+    // The likelihood is log-concave, so once the ratio is below 1, the
+    // remaining terms are bounded by a geometric series.
+    const double rr = ratio_ddr.x[0];
+    if ((rr < 1.0) && (term_ddr.x[0] * rr < (1.0 - rr) * sum_ddr.x[0] * k2m64 * k2m44 * (1.0 / 16))) {
+      break;
+    }
+  }
+  return sum_ddr;
+}
+
+double PhyperHuge(double q, double m, dd_real n_ddr, double k, uint32_t lower_tail, uint32_t midp, uint32_t logp) {
+  const double n_hi = n_ddr.x[0];
+  const double n_lo = n_ddr.x[1];
+  PhyperExpansion expansion;
+  // Support is [max(0, k - n), min(k, m)].  Compare exactly.
+  {
+    // q + n - k < 0?  The sign of a nonoverlapping expansion is the sign of
+    // its largest component.
+    expansion.len = 0;
+    PhyperExpansionGrow(n_lo, &expansion);
+    PhyperExpansionGrow(n_hi, &expansion);
+    PhyperExpansionGrow(-k, &expansion);
+    PhyperExpansionGrow(q, &expansion);
+    const uint32_t below = (q < 0) || (expansion.comp[expansion.len - 1] < 0);
+    const uint32_t above = (q > k) || (q > m) || ((q == fmin(k, m)) && (!midp));
+    if (below || above) {
+      const uint32_t is_one = (above == lower_tail);
+      if (logp) {
+        return is_one? 0.0 : -INFINITY_D;
+      }
+      return is_one? 1.0 : 0.0;
+    }
+  }
+  PhyperHugeTable table;
+  table.m = m;
+  table.n = n_ddr;
+  table.k = k;
+  table.m11 = ddr_maked(q);
+  table.m12 = ddr_add2d(m, -q);  // exact
+  table.m21 = ddr_add2d(k, -q);  // exact
+  // m22 = n - k + q: still in the expansion.
+  table.m22 = PhyperExpansionToDdr(&expansion);
+  expansion.len = 0;
+  PhyperExpansionGrow(n_lo, &expansion);
+  PhyperExpansionGrow(n_hi, &expansion);
+  PhyperExpansionGrow(m, &expansion);
+  table.N = PhyperExpansionToDdr(&expansion);
+  PhyperExpansionGrow(-k, &expansion);
+  table.nc = PhyperExpansionToDdr(&expansion);
+  PhyperExpansionGrow(-k, &expansion);
+  table.nc_minus_n = PhyperExpansionToDdr(&expansion);
+  int32_t ee = ilogb(table.N.x[0]) - 450;
+  if (ee < 0) {
+    ee = 0;
+  }
+  table.e = ee;
+  {
+    // D * 2^{-2e} = (q*m + q*n - m*k) * 2^{-2e}.  Scaling by 2^{-e} is exact,
+    // and since everything is an integer, all the two-prod components are
+    // multiples of 2^{-2e} >= 2^{-902}: no underflow.
+    const double scale = ldexp(1.0, -ee);
+    const double q_s = q * scale;
+    const double m_s = m * scale;
+    const double nh_s = n_hi * scale;
+    const double nl_s = n_lo * scale;
+    const double k_s = k * scale;
+    expansion.len = 0;
+    PhyperExpansionAddProd(q_s, m_s, &expansion);
+    PhyperExpansionAddProd(q_s, nh_s, &expansion);
+    PhyperExpansionAddProd(q_s, nl_s, &expansion);
+    PhyperExpansionAddProd(-m_s, k_s, &expansion);
+    table.d_s = PhyperExpansionToDdr(&expansion);
+    PhyperExpansionGrow(0.5 * m_s * scale, &expansion);
+    PhyperExpansionGrow(0.5 * nh_s * scale, &expansion);
+    PhyperExpansionGrow(0.5 * nl_s * scale, &expansion);
+    table.dev_s = PhyperExpansionToDdr(&expansion);
+  }
+  // Compute log of the smaller-ish tail: the lower tail P(X <= q) if
+  // dev <= 0, otherwise the upper tail P(X > q) (midp-adjusted).
+  uint32_t is_upper = (table.dev_s.x[0] > 0);
+  dd_real ln_tail_ddr;
+  const uint32_t order = PhyperHugeUniformOrder(&table);
+  if (order) {
+    HuHugeInput hin;
+    hin.a = ddr_addd(table.m11, 0.5);
+    hin.b = ddr_addd(table.m12, -0.5);
+    hin.c = ddr_addd(table.m21, -0.5);
+    hin.d = ddr_addd(table.m22, 0.5);
+    hin.K = ddr_maked(m);
+    hin.M = n_ddr;
+    hin.n = ddr_maked(k);
+    hin.nc = table.nc;
+    hin.N = table.N;
+    hin.nc_minus_n = table.nc_minus_n;
+    hin.dev_s = table.dev_s;
+    hin.e = ee;
+    ln_tail_ddr = HypergeomUniformLnTailHuge(&hin, order, &is_upper);
+    // Upper: T + P(X = q)/2.  Lower: T - P(X = q)/2 >= T/2.  Where the
+    // expansion applies (|t| < ~0.194), the log of the adjustment factor is
+    // at most ~0.2 in magnitude, and its absolute error is ~|log(T)| *
+    // 2^{-104}.  So once |log(T)| > 2^90, it's negligible (and it can't be
+    // computed this way anyway, since log(P(X = q)) - log(T) would be
+    // garbage).
+    if (midp && (ln_tail_ddr.x[0] > -0x1p90)) {
+      const dd_real ln_prob_ddr = PhyperHugeLnProb(&table);
+      dd_real half_ratio_ddr = ddr_mul_pwr2(ddr_exp(ddr_sub(ln_prob_ddr, ln_tail_ddr)), 0.5);
+      if (!is_upper) {
+        half_ratio_ddr = ddr_negate(half_ratio_ddr);
+      }
+      ln_tail_ddr = ddr_add(ln_tail_ddr, ddr_log1p(half_ratio_ddr));
+    }
+  } else {
+    const dd_real sum_ddr = PhyperHugeTailSum(&table, is_upper, midp);
+    if (ddr_is_zero(sum_ddr)) {
+      // Empty upper tail (q is at the top of the support, without midp).
+      const uint32_t is_one = lower_tail;
+      if (logp) {
+        return is_one? 0.0 : -INFINITY_D;
+      }
+      return is_one? 1.0 : 0.0;
+    }
+    ln_tail_ddr = ddr_add(PhyperHugeLnProb(&table), ddr_log(sum_ddr));
+  }
+  if (is_upper != lower_tail) {
+    if (logp) {
+      return ln_tail_ddr.x[0];
+    }
+    if (ln_tail_ddr.x[0] < -800.0) {
+      return 0.0;
+    }
+    return ddr_to_double_unscale128(ddr_exp(ddr_add(ln_tail_ddr, _ddr_128log2)));
+  }
+  // Complement; the tail computed above is at most ~1/2 (for tiny tables,
+  // somewhat more), so there's no harmful cancellation.
+  if (!logp) {
+    return -ddr_subd(ddr_exp(ln_tail_ddr), 1.0).x[0];
+  }
+  return ddr_log1p_negexp(ln_tail_ddr);
 }
 
 #ifdef __cplusplus

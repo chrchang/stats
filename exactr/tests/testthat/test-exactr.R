@@ -205,6 +205,36 @@ test_that("qbinom works", {
   expect_true(is.finite(z))
 })
 
+test_that("qbinom handles overshooting guesses and tiny upper-tail p", {
+  ## Lower tail, p close to 1: the initial guess can overshoot, and the
+  ## downward search used to be off by one or more.  P(X <= 8) = 0.99869 here.
+  expect_equal(qbinom(0.9962621, 223, 0.011587155344081525), 8)
+  expect_equal(qbinom(0.9974966, 182, 0.07270964), 24)
+  expect_equal(qbinom(0.9997459, 138, 0.1151263), 30)
+  set.seed(3)
+  for (i in 1:300) {
+    n <- floor(2^runif(1, 2, 16))
+    pr <- 10^runif(1, -3, -0.5)
+    p <- 1 - 10^runif(1, -6, -0.5)
+    expect_equal(qbinom(p, n, pr), stats::qbinom(p, n, pr))
+  }
+
+  ## Upper tail with p < 2^-53: 1 - p used to be formed explicitly.
+  expect_equal(qbinom(1e-20, 1000, 0.01, lower.tail=FALSE), 51)
+  expect_equal(qbinom(-80, 1000, 0.01, lower.tail=FALSE, log.p=TRUE), 69)
+  expect_equal(qbinom(1e-300, 1000, 0.01, lower.tail=FALSE), stats::qbinom(1e-300, 1000, 0.01, lower.tail=FALSE))
+  for (n in c(50, 1000, 123456789)) {
+    for (pr in c(0.001, 0.3, 0.999)) {
+      k <- round(n * pr + sqrt(n * pr * (1 - pr)) * c(8, 12, 20))
+      k <- k[k < n]
+      sf <- pbinom(k, n, pr, lower.tail=FALSE)
+      ok <- sf > 0
+      expect_equal(qbinom(sf[ok], n, pr, lower.tail=FALSE), k[ok])
+      expect_equal(qbinom(log(sf[ok]), n, pr, lower.tail=FALSE, log.p=TRUE), k[ok])
+    }
+  }
+})
+
 test_that("binom.test works", {
   ## From R 4.6.1 tests/reg-test-2.{R,Rout.save} .
   expect_snapshot({
@@ -457,6 +487,62 @@ test_that("qhyper works", {
   expect_equal(Rhyper, qhyper(log1p(-Phyper)+ep, m=40, n=30, k=20, lower=F, log=T))
 })
 
+test_that("qhyper handles tiny upper-tail p", {
+  ## 1 - p used to be formed explicitly, so every p < 2^-53 gave the same
+  ## answer.  (stats::qhyper() returns 202 for all of these.)
+  expect_equal(qhyper(1e-10, 500, 500, 300, lower.tail=FALSE), 196)
+  expect_equal(qhyper(1e-17, 500, 500, 300, lower.tail=FALSE), 211)
+  expect_equal(qhyper(1e-20, 500, 500, 300, lower.tail=FALSE), 216)
+  expect_equal(qhyper(log(1e-20), 500, 500, 300, lower.tail=FALSE, log.p=TRUE), 216)
+  for (mnk in list(c(500, 500, 300), c(30, 7000, 2000), c(123456, 654321, 99999))) {
+    m <- mnk[1]; n <- mnk[2]; k <- mnk[3]
+    mu <- k * m / (m + n)
+    sdev <- sqrt(mu * (n / (m + n)) * ((m + n - k) / (m + n - 1)))
+    x <- unique(pmin(round(mu + sdev * c(6, 10, 15)), min(m, k) - 1))
+    sf <- phyper(x, m, n, k, lower.tail=FALSE)
+    ok <- sf > 0
+    expect_equal(qhyper(sf[ok], m, n, k, lower.tail=FALSE), x[ok])
+    expect_equal(qhyper(log(sf[ok]), m, n, k, lower.tail=FALSE, log.p=TRUE), x[ok])
+  }
+  ## Exact symmetric-median tie in the upper tail: P(X > 1) = 1/2.
+  expect_equal(qhyper(0.5, 500, 500, 3, lower.tail=FALSE), 1)
+})
+
+test_that("qhyper/qbinom boundary p values map to the ends of the support", {
+  ## qhyper(1, ...) used to return 209 here, and lower.tail=FALSE hung.
+  expect_equal(qhyper(1, 500, 500, 300), 300)
+  expect_equal(qhyper(0, 500, 500, 300, log.p=TRUE), 300)
+  expect_equal(qhyper(1, 500, 500, 300, lower.tail=FALSE), 0)
+  expect_equal(qhyper(0, 500, 500, 300, lower.tail=FALSE, log.p=TRUE), 0)
+  expect_equal(qhyper(0, 500, 500, 300, lower.tail=FALSE), 300)
+  expect_equal(qhyper(0, 500, 500, 300), 0)
+  expect_equal(qhyper(1, 7000, 30, 7010), 7000)
+  expect_equal(qhyper(1, 7000, 30, 7010, lower.tail=FALSE), 6980)
+  expect_equal(qhyper(0, 7000, 30, 7010), 6980)
+  expect_equal(qbinom(1, 1000, 0.3), 1000)
+  expect_equal(qbinom(1, 1000, 0.3, lower.tail=FALSE), 0)
+  expect_equal(qbinom(0, 1000, 0.3, lower.tail=FALSE), 1000)
+  expect_equal(qbinom(0, 1000, 0.3, log.p=TRUE), 1000)
+})
+
+test_that("qbinom is fast and exact near the median for huge n", {
+  ## These used to take up to ~60 ms each.
+  n <- 2^50 - 1
+  expect_equal(qbinom(0.5, n, 0.5), (n - 1) / 2)
+  expect_equal(qbinom(0.5, n, 0.5, lower.tail=FALSE), (n - 1) / 2)
+  for (pr in c(0.5, 0.01, 0.999)) {
+    for (sz in c(2^20 - 1, 2^36 + 7, 2^45 + 3)) {
+      k <- round(sz * pr + sqrt(sz * pr * (1 - pr)) * c(-2, -0.3, 0, 0.4, 1.7))
+      cdf <- pbinom(k, sz, pr)
+      ok <- !duplicated(cdf) & (cdf < 1)
+      expect_equal(qbinom(cdf[ok], sz, pr), k[ok])
+      sf <- pbinom(k, sz, pr, lower.tail=FALSE)
+      ok <- !duplicated(sf) & (sf > 0)
+      expect_equal(qbinom(sf[ok], sz, pr, lower.tail=FALSE), k[ok])
+    }
+  }
+})
+
 test_that("fisher.test works", {
   ## Based on fisher.test() tests in R 4.6.1 tests/reg-tests-1{a,b,d,e}.R .
   x <- matrix(c(2, 2, 4, 8, 6, 0, 1, 1, 7, 8, 1, 3, 1, 3, 7, 4, 2, 2, 2,
@@ -502,6 +588,13 @@ test_that("fisher.test works", {
                ,0,0,0,0,0, 2
                 ), nrow=6, byrow=TRUE)
   expect_equal(fisher.test(d)$p.value, 0.63221605315178575, tolerance = 1e-12)
+
+  ## or = or.denom reaches the nonstandard-odds-ratio code with odds 1.  Its
+  ## far-tail search once looped forever when one step changed the
+  ## likelihood by more than 2^53.
+  x <- matrix(c(999999998, 2, 3, 999999998), 2)
+  expect_equal(fisher.test(x, or = 3, or.denom = 3, log.p = TRUE)$log.p.value,
+               fisher.test(x, log.p = TRUE)$log.p.value, tolerance = 1e-12)
 })
 
 test_that("fisher.test works on 2xk and 3x3 tables", {
@@ -658,5 +751,48 @@ test_that("fisher.test respects time.limit", {
                    fisher.test(x35)$p.value)
   for (bad in list(0, -1, NA, "60", c(1, 2))) {
     expect_error(fisher.test(x35, time.limit = bad), "time.limit")
+  }
+})
+
+test_that("qhyper is exported", {
+  expect_true("qhyper" %in% getNamespaceExports("exactr"))
+  expect_equal(exactr::qhyper(1e-20, 500, 500, 300, lower.tail = FALSE), 216)
+})
+
+test_that("fisher.test pval.only works", {
+  x22 <- matrix(c(3, 1, 1, 3), 2)
+  full <- fisher.test(x22)
+  r <- fisher.test(x22, pval.only = TRUE)
+  expect_s3_class(r, "htest")
+  expect_identical(r$p.value, full$p.value)
+  expect_identical(r$null.value, full$null.value)
+  expect_null(r$estimate)
+  expect_null(r$conf.int)
+  expect_identical(names(r), c("p.value", "null.value", "alternative", "method", "data.name"))
+  expect_error(fisher.test(x22, pval.only = TRUE, conf.int = TRUE),
+               "'pval.only' and 'conf.int' may not both be true")
+  expect_error(fisher.test(x22, pval.only = NA), "'pval.only' must be a single boolean value")
+  # explicit conf.int = FALSE still computes the estimate
+  r2 <- fisher.test(x22, conf.int = FALSE)
+  expect_null(r2$conf.int)
+  expect_false(is.null(r2$estimate))
+  # log.p, one-sided, and non-null or
+  r3 <- fisher.test(x22, pval.only = TRUE, log.p = TRUE, alternative = "greater", or = 2)
+  expect_equal(r3$log.p.value, fisher.test(x22, log.p = TRUE, alternative = "greater", or = 2)$log.p.value)
+  # huge counts
+  big <- matrix(c(2^40, 2^40 + 3e6, 2^40 + 1e6, 2^40), 2)
+  expect_equal(fisher.test(big, pval.only = TRUE)$p.value, fisher.test(big, conf.int = FALSE)$p.value)
+  # no effect beyond 2x2, including tables forwarded to stats::fisher.test()
+  x23 <- matrix(c(3, 1, 1, 3, 2, 2), 2)
+  expect_identical(fisher.test(x23, pval.only = TRUE)$p.value, fisher.test(x23)$p.value)
+  x99 <- matrix(c(rep(1:3, 27)), 9)
+  expect_equal(fisher.test(x99, pval.only = TRUE, simulate.p.value = TRUE, B = 10)$method,
+               fisher.test(x99, simulate.p.value = TRUE, B = 10)$method)
+  if ("pval.only" %in% names(formals(stats::fisher.test))) {
+    # stats sums in double precision, so only agreement to ~1e-8 is expected
+    expect_equal(fisher.test(x22, pval.only = TRUE)$p.value,
+                 stats::fisher.test(x22, pval.only = TRUE)$p.value)
+    expect_identical(names(fisher.test(x22, pval.only = TRUE)),
+                     names(stats::fisher.test(x22, pval.only = TRUE)))
   }
 })

@@ -3,7 +3,7 @@ import argparse
 import exact_tests
 import math
 import scipy
-import timeit
+from bench_util import sec_per_call
 """
 This collects benchmark results for exact_tests.cond_odds_ratio{,_ci}().
 """
@@ -41,13 +41,13 @@ def odds_ratio_benchmark(ab: float, ac: float, z: float, pow2s: list[int], num_t
         c = cur_ac - a
         d = d_minus_a + a
         table = [[a, b], [c, d]]
-        est_secs_base = timeit.timeit(lambda: exact_tests.cond_odds_ratio(a, b, c, d), number=num_trials_per_pow2) / num_trials_per_pow2
-        ci_secs_base = timeit.timeit(lambda: exact_tests.cond_odds_ratio_ci(a, b, c, d), number=num_trials_per_pow2) / num_trials_per_pow2
+        est_secs_base = sec_per_call(lambda: exact_tests.cond_odds_ratio(a, b, c, d), num_trials_per_pow2)
+        ci_secs_base = sec_per_call(lambda: exact_tests.cond_odds_ratio_ci(a, b, c, d), num_trials_per_pow2)
         if pow2 < 32:
             # scipy implementation uses int32s
-            est_secs_scipy = timeit.timeit(lambda: scipy.stats.contingency.odds_ratio(table), number=num_trials_per_pow2) / num_trials_per_pow2
+            est_secs_scipy = sec_per_call(lambda: scipy.stats.contingency.odds_ratio(table), num_trials_per_pow2)
             if not omit_scipy_ci:
-                ci_secs_scipy = timeit.timeit(lambda: scipy.stats.contingency.odds_ratio(table).confidence_interval(), number=num_trials_per_pow2) / num_trials_per_pow2
+                ci_secs_scipy = sec_per_call(lambda: scipy.stats.contingency.odds_ratio(table).confidence_interval(), num_trials_per_pow2)
                 print(f"n=(2^{pow2})-1: est={est_secs_base:.3g}  ci={ci_secs_base:.3g}  scipy_est={est_secs_scipy:.3g}  scipy_ci={ci_secs_scipy:.3g} sec/iter")
             else:
                 print(f"n=(2^{pow2})-1: est={est_secs_base:.3g}  ci={ci_secs_base:.3g}  scipy_est={est_secs_scipy:.3g} sec/iter")
@@ -70,7 +70,7 @@ def parse_commandline_args():
     optionalarg.add_argument('-e', '--exps', type=str, default="5,10,15,35",
                              help="Test n=2**<these values> - 1.")
     optionalarg.add_argument('-n', '--number', type=int, default=10,
-                             help="Number of trials per power-of-2 tier.")
+                             help="Minimum number of timed calls per power-of-2 tier (fast calls are repeated more).")
     optionalarg.add_argument('-o', '--omit-scipy-ci', action="store_true",
                              help="Skip scipy CI.")
     cmd_args = parser.parse_args()

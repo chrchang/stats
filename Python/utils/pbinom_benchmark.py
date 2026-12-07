@@ -3,7 +3,7 @@ import argparse
 import exact_tests
 import math
 import scipy
-import timeit
+from bench_util import sec_per_call
 """
 This collects benchmark results for exact_tests.pbinom().
 """
@@ -32,12 +32,12 @@ def pbinom_benchmark(p: float, z: float, pow2s: list[int], num_trials_per_pow2: 
             k = 0
         elif k > n:
             k = n
-        secs_noapprox = timeit.timeit(lambda: exact_tests.pbinom(k, n, p, logp=logp), number=num_trials_per_pow2) / num_trials_per_pow2
-        secs_approx = timeit.timeit(lambda: exact_tests.pbinom(k, n, p, approx=True, logp=logp), number=num_trials_per_pow2) / num_trials_per_pow2
+        secs_noapprox = sec_per_call(lambda: exact_tests.pbinom(k, n, p, logp=logp), num_trials_per_pow2)
+        secs_approx = sec_per_call(lambda: exact_tests.pbinom(k, n, p, approx=True, logp=logp), num_trials_per_pow2)
         if not logp:
-            secs_scipy = timeit.timeit(lambda: scipy.stats.binom.cdf(k, n, p), number=num_trials_per_pow2) / num_trials_per_pow2
+            secs_scipy = sec_per_call(lambda: scipy.stats.binom.cdf(k, n, p), num_trials_per_pow2)
         else:
-            secs_scipy = timeit.timeit(lambda: scipy.stats.binom.logcdf(k, n, p), number=num_trials_per_pow2) / num_trials_per_pow2
+            secs_scipy = sec_per_call(lambda: scipy.stats.binom.logcdf(k, n, p), num_trials_per_pow2)
         print(f"n=(2^{pow2})-1: base={secs_noapprox:.3g}  approx={secs_approx:.3g}  scipy={secs_scipy:.3g} sec/iter")
 
 
@@ -52,7 +52,7 @@ def parse_commandline_args():
     optionalarg.add_argument('-e', '--exps', type=str, default="5,20,35",
                              help="Test n=2**<these values> - 1.")
     optionalarg.add_argument('-n', '--number', type=int, default=10,
-                             help="Number of trials per power-of-2 tier.")
+                             help="Minimum number of timed calls per power-of-2 tier (fast calls are repeated more).")
     optionalarg.add_argument('-l', '--logp', action="store_true",
                              help="Test logp=True.")
     cmd_args = parser.parse_args()

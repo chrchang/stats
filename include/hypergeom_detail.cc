@@ -41,6 +41,38 @@ dd_real hypergeom_ln_prob_loader(dd_real m11_ddr, dd_real m12_ddr, dd_real m21_d
   // log=TRUE) is 0 when the true value is around -2^{-55}.  Fortunately, this
   // case is straightforward to handle by other means.
 
+  // Small tables (total < 256): sum log-factorials from the triple-double
+  // table, in double-double arithmetic.  The terms are < lfact(255) < 2^11 and
+  // partial sums stay below 2^13, so absolute error is a small multiple of
+  // 2^{-106} * 2^12; the worst case found in testing (all tables with total
+  // <= 48, plus 1.5M random larger ones) was 2^{-92.9}, vs. 2^{-96.0} for the
+  // general path below on the same tables.  Unless a margin is zero (handled
+  // exactly here), the probability is at most (N-1)/N, so |log-probability| >
+  // 1/256 and relative error stays below ~2^{-84} (2^{-86.8} in testing).
+  // This is ~25x faster than the general path.  (Summing in triple-double
+  // instead roughly doubles the cost of a small-table dhyper() call.)
+  if ((m11_ddr.x[0] + m12_ddr.x[0] + m21_ddr.x[0] + m22_ddr.x[0] < _tdr_n_ln_fact) && (m11_ddr.x[1] == 0) && (m12_ddr.x[1] == 0) && (m21_ddr.x[1] == 0) && (m22_ddr.x[1] == 0)) {
+    const int32_t m11 = S_CAST(int32_t, m11_ddr.x[0]);
+    const int32_t m12 = S_CAST(int32_t, m12_ddr.x[0]);
+    const int32_t m21 = S_CAST(int32_t, m21_ddr.x[0]);
+    const int32_t m22 = S_CAST(int32_t, m22_ddr.x[0]);
+    const int32_t m1x = m11 + m12;
+    const int32_t m2x = m21 + m22;
+    const int32_t mx1 = m11 + m21;
+    const int32_t mx2 = m12 + m22;
+    if ((!m1x) || (!m2x) || (!mx1) || (!mx2)) {
+      return ddr_maked(0);
+    }
+    dd_real numer_ddr = ddr_add(ddr_make_td(_tdr_ln_fact[m1x]), ddr_make_td(_tdr_ln_fact[m2x]));
+    numer_ddr = ddr_add(numer_ddr, ddr_make_td(_tdr_ln_fact[mx1]));
+    numer_ddr = ddr_add(numer_ddr, ddr_make_td(_tdr_ln_fact[mx2]));
+    dd_real denom_ddr = ddr_add(ddr_make_td(_tdr_ln_fact[m1x + m2x]), ddr_make_td(_tdr_ln_fact[m11]));
+    denom_ddr = ddr_add(denom_ddr, ddr_make_td(_tdr_ln_fact[m12]));
+    denom_ddr = ddr_add(denom_ddr, ddr_make_td(_tdr_ln_fact[m21]));
+    denom_ddr = ddr_add(denom_ddr, ddr_make_td(_tdr_ln_fact[m22]));
+    return ddr_sub(numer_ddr, denom_ddr);
+  }
+
   // Normalize: m11 >= m22, m12 >= m21, m21 >= m22.
   if (ddr_lt(m11_ddr, m22_ddr)) {
     swap_ddr(&m11_ddr, &m22_ddr);
@@ -226,17 +258,25 @@ double hypergeom_ln_prob_dbl(double m11, double m12, double m21, double m22) {
       return log1p(-xx / (1 + xx));
     }
     // Second binomial term has k=0, so it's just n log q.
+    // pp and qq are rounded separately, so pp + qq != 1 in general, and the
+    // cancellation of the shared p (see above) needs log(q) to be computed
+    // from the same p as everything else: with q close to 1, log(qq) is off
+    // by ~2^{-53} / (1 - q) relative, which mx2 can amplify far beyond the
+    // log-probability's magnitude.  (Before this was fixed, errors of up to
+    // ~6e4 * 2^{-53} were observed for e.g. (159266, 13593633600, 0, 38879).)
+    const double log_qq = (pp < 0.5)? log1p(-pp) : log(qq);
+    const double log_pp = (qq < 0.5)? log1p(-qq) : log(pp);
     if (m11 == 0) {
       // First binomial term has k=n, so it's just n log p.
       const double stirlerr_sum = stirlerr_dbl(m1x) + stirlerr_dbl(m2x) - stirlerr_dbl(mxx);
       const double half_lf = 0.5 * log(kTwoPi * (m2x / mxx) * m1x);
-      return (mx1 * log(pp) + mx2 * log(qq)) + ((stirlerr_sum + loader_bd0_pair_dbl(m2x, mxx, pp, qq)) + half_lf);
+      return (mx1 * log_pp + mx2 * log_qq) + ((stirlerr_sum + loader_bd0_pair_dbl(m2x, mxx, pp, qq)) + half_lf);
     }
     const double stirlerr_sum = (stirlerr_dbl(mx1) - stirlerr_dbl(m11) - stirlerr_dbl(m21)) - (stirlerr_dbl(mxx) - stirlerr_dbl(m1x) - stirlerr_dbl(m2x));
     const double bd0_sum = loader_bd0_pair_dbl(m21, mx1, pp, qq) - loader_bd0_pair_dbl(m2x, mxx, pp, qq);
     // (Only two binomial terms here, so the 2*pi factors cancel.)
     const double half_lf_sum = 0.5 * log(((m21 / mx1) * (m11 / m1x)) * (mxx / m2x));
-    return mx2 * log(qq) + ((stirlerr_sum - bd0_sum) - half_lf_sum);
+    return mx2 * log_qq + ((stirlerr_sum - bd0_sum) - half_lf_sum);
   }
   const double stirlerr_sum = (stirlerr_dbl(mx1) - stirlerr_dbl(m11) - stirlerr_dbl(m21)) + (stirlerr_dbl(mx2) - stirlerr_dbl(m12) - stirlerr_dbl(m22)) - (stirlerr_dbl(mxx) - stirlerr_dbl(m1x) - stirlerr_dbl(m2x));
   const double bd0_sum = (loader_bd0_pair_dbl(m21, mx1, pp, qq) + loader_bd0_pair_dbl(m22, mx2, pp, qq)) - loader_bd0_pair_dbl(m2x, mxx, pp, qq);

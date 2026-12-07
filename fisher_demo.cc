@@ -87,7 +87,7 @@ static double Fisher2xkDemoLnP(const uint64_t* vals, uint32_t k, uint32_t midp) 
     obs[row_idx] = S_CAST(int32_t, vals[2 * row_idx]);
     obs[k + row_idx] = S_CAST(int32_t, vals[2 * row_idx + 1]);
   }
-  return Fisher2xkLnP(obs, k, midp, -DBL_MAX);
+  return Fisher2xkP(obs, k, midp, 1, -DBL_MAX);
 }
 
 // vals[] is a 3x3 table in row-major order, and must sum to less than 2^31.
@@ -96,7 +96,7 @@ static double Fisher33DemoLnP(const uint64_t* vals, uint32_t midp) {
   for (uint32_t cell_idx = 0; cell_idx != 9; ++cell_idx) {
     obs[cell_idx] = S_CAST(int32_t, vals[cell_idx]);
   }
-  return Fisher33LnP(obs, midp, -DBL_MAX);
+  return Fisher33P(obs, midp, 1, -DBL_MAX);
 }
 
 #ifdef __cplusplus
@@ -151,7 +151,7 @@ int32_t main(int argc, char** argv) {
           reterr = kPglRetNotYetSupported;
           goto main_ret_1;
         }
-        double ln_pval = Fisher23LnP(m11, m21, m31, m12, m22, m32, midp);
+        double ln_pval = Fisher23P(m11, m21, m31, m12, m22, m32, midp, 1);
         char buf[80];
         char* write_iter = strcpya(buf, "P-value: ");
         write_iter = lntoa_g(ln_pval, write_iter);
@@ -356,7 +356,7 @@ int32_t main(int argc, char** argv) {
               reterr = kPglRetNotYetSupported;
               goto main_ret_1;
             }
-            ln_pval = Fisher23LnP(m11, m21, m31, m12, m22, m32, midp);
+            ln_pval = Fisher23P(m11, m21, m31, m12, m22, m32, midp, 1);
           }
         }
       main_print_pval:

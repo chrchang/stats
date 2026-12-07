@@ -7,6 +7,7 @@ ISRC = include/binom.cc \
        include/fisher_network.cc \
        include/hypergeom.cc \
        include/hypergeom_detail.cc \
+       include/hypergeom_uniform.cc \
        include/nchypergeom_fisher.cc \
        include/pois.cc \
        include/plink2_base.cc \

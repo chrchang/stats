@@ -1,4 +1,18 @@
-# exactr 0.1.3 (development)
+# exactr 0.2.0 (development)
+* qhyper() is now exported (masking stats::qhyper()).  It is exact up to a
+  half-ulp adjustment of p, takes a few to tens of microseconds regardless of
+  m+n (stats::qhyper() takes O(k) time, e.g. ~26 seconds at m+n ~ 2^35), and
+  fixes stats::qhyper() results that are off by more than 1 for large m+n, or
+  that ignore p in the upper tail when p < 2^-53.
+* fisher.test() gains a pval.only argument, matching R 4.7's
+  stats::fisher.test(): in the 2x2 case, pval.only = TRUE skips the
+  conditional MLE odds ratio and returns only p.value (and log.p.value) and
+  null.value.  conf.int now defaults to !pval.only.
+* Internal qbinom() and qhyper() fixes: qbinom() could return a value 1-3 too
+  high when p was close to 1; lower.tail = FALSE ignored p when p < 2^-53;
+  qhyper(1, ...) returned an interior value, and could hang with
+  lower.tail = FALSE.  qbinom() near the median now takes constant time (it
+  took up to ~60 ms at n ~ 2^50).
 * fisher.test() on 3xk and kx3 tables now usually uses a network algorithm
   first (merging partial tables that leave the same subproblem, with bounds on
   each subproblem's most and least probable completions), which is much faster

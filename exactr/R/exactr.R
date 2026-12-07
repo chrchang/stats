@@ -518,14 +518,16 @@ poisson.test <- function(x, T=1, r=1,
 #' @param q vector which can be interpreted as numbers of white balls drawn
 #'   without replacement from an urn which contains both black and white balls.
 #' @param m the number of white balls in the urn.
-#' @param n the number of black balls in the urn.
+#' @param n the number of black balls in the urn; m+n can be as large as
+#'   2^900.
 #' @param k the number of balls drawn from the urn, must be in \[0, m+n\].
 #' @param lower.tail logical; if TRUE, probabilities are P\[X <= x\],
 #'   otherwise, P\[X > x\].
 #' @param log.p logical; if TRUE, probabilities p are given as log(p).
 #' @param approx logical; if FALSE (the default), aim for bit-exact results,
 #'   otherwise use a faster algorithm (which is still more accurate than R
-#'   4.6.1 phyper() and scipy 1.18 stats.hypergeom.cdf()).
+#'   4.6.1 phyper() and scipy 1.18 stats.hypergeom.cdf()).  Has no effect
+#'   when m+n >= 2^52.
 #'
 #' @details Based on the QD high-precision library.
 #'
@@ -571,16 +573,27 @@ phyper <- function(q, m, n, k, lower.tail=TRUE, log.p=FALSE, approx=FALSE) {
 #' @param m the number of white balls in the urn.
 #' @param n the number of black balls in the urn.
 #' @param k the number of balls drawn from the urn, must be in \[0, m+n\].
+#'   m+n must be less than 2^52.
 #' @param lower.tail logical; if TRUE, probabilities are P\[X <= x\],
 #'   otherwise, P\[X > x\].
 #' @param log.p logical; if TRUE, probabilities p are given as log(p).
 #'
-#' @details Starts with CLT-based initial guess, follows with Newton iteration
-#' to find a close-enough pmf value before evaluating cdf.
+#' @details Returns the smallest x with P\[X <= x\] >= p (or, if
+#'   `lower.tail = FALSE`, P\[X > x\] <= p), comparing against p with
+#'   enough precision that the result is exact up to a half-ulp adjustment of
+#'   p (so that `qhyper(phyper(x, ...), ...)` returns x).  Large cases use a
+#'   uniform asymptotic expansion, so the cost is a few microseconds to tens of
+#'   microseconds regardless of m+n; stats::qhyper() takes O(k) time, and in R
+#'   4.7.0-devel can be off by more than 1 when m+n is large (e.g. by 24 at
+#'   m+n ~ 2^35), and loses all upper-tail precision for p < 2^-53.
 #'
 #' @return ppf(p).
 #'
-#' @keywords internal
+#' @examples
+#' qhyper(0.5, 2^29, 2^29, 3e8)
+#' qhyper(1e-20, 500, 500, 300, lower.tail = FALSE)
+#'
+#' @export
 qhyper <- function(p, m, n, k, lower.tail=TRUE, log.p=FALSE) {
   if (!is.numeric(p)) {
     stop("'p' must be a numeric vector")
@@ -645,8 +658,13 @@ qhyper <- function(p, m, n, k, lower.tail=TRUE, log.p=FALSE) {
 #' @param alternative indicates the alternative hypothesis and must be one of
 #'   "`two.sided`", "`greater`" or "`less`".  You can specify just the initial
 #'   letter.  Only used in the 2x2 case.
+#' @param pval.only logical indicating if only the p-value (and, in the 2x2
+#'   case, the null odds ratio) should be returned.  In the 2x2 case, this
+#'   skips the conditional MLE odds ratio computation.  Matches the R 4.7
+#'   stats::fisher.test() option of the same name.
 #' @param conf.int logical indicating if a confidence interval for the odds
-#'   ratio in a 2x2 table should be computed (and returned).
+#'   ratio in a 2x2 table should be computed (and returned).  Defaults to
+#'   `!pval.only`; may not be TRUE if `pval.only` is TRUE.
 #' @param conf.level confidence level for the returned confidence interval.
 #'   Only used in the 2x2 case and if `conf.int = TRUE`.
 #' @param simulate.p.value a logical indicating whether to compute p-values by
@@ -775,7 +793,7 @@ qhyper <- function(p, m, n, k, lower.tail=TRUE, log.p=FALSE) {
 #'   \item{p.value}{the p- or midp-value of the test.}
 #'   \item{log.p.value}{the log-p- or log-midp-value of the test.  Only present if argument `log.p = TRUE`.}
 #'   \item{conf.int}{a confidence interval for the odds ratio.  Only present in the 2x2 case and if argument `conf.int = TRUE`.}
-#'   \item{estimate}{an estimate of the odds ratio.  Note that the _conditional_ Maximum Likelihood Estimate (MLE) rather than the unconditional MLE (the sample odds ratio) is used.  Only present in the 2x2 case.}
+#'   \item{estimate}{an estimate of the odds ratio.  Note that the _conditional_ Maximum Likelihood Estimate (MLE) rather than the unconditional MLE (the sample odds ratio) is used.  Only present in the 2x2 case, and if argument `pval.only = FALSE`.}
 #'   \item{null.value}{the odds ratio under the null, `or`.  Only present in the 2x2 case.}
 #'   \item{alternative}{a character string describing the alternative hypothesis.}
 #'   \item{method}{character string starting with "`Fisher's Exact Test for Count Data`".}
@@ -854,7 +872,8 @@ qhyper <- function(p, m, n, k, lower.tail=TRUE, log.p=FALSE) {
 fisher.test <- function(x, y = NULL, workspace = 67108864, hybrid = FALSE,
                         hybridPars = c(expect = 5, percent = 80, Emin = 1),
                         control = list(), or = 1, alternative = "two.sided",
-                        conf.int = TRUE, conf.level = 0.95,
+                        pval.only = FALSE, conf.int = !pval.only,
+                        conf.level = 0.95,
                         simulate.p.value = FALSE, B = 2000, midp = FALSE,
                         log.p = FALSE, or.denom = 1, time.limit = 3600) {
   ## This closely follows parts of the GPL-2.0-or-later fisher.test.R from R
@@ -900,6 +919,9 @@ fisher.test <- function(x, y = NULL, workspace = 67108864, hybrid = FALSE,
   if (!is.boolean(log.p)) {
     stop("'log.p' must be a single boolean value")
   }
+  if (!is.boolean(pval.only)) {
+    stop("'pval.only' must be a single boolean value")
+  }
   if (!(is.numeric(time.limit) && (length(time.limit) == 1L) && !is.na(time.limit) && (time.limit > 0))) {
     stop("'time.limit' must be a single positive number (or Inf)")
   }
@@ -931,7 +953,13 @@ fisher.test <- function(x, y = NULL, workspace = 67108864, hybrid = FALSE,
   fwd.args$control <- substitute(control)
   fwd.args$or <- substitute(or)
   fwd.args$alternative <- substitute(alternative)
-  fwd.args$conf.int <- substitute(conf.int)
+  ## conf.int's default refers to pval.only, which doesn't exist in the
+  ## caller's frame, so only forward it when supplied.  pval.only itself has
+  ## no effect on the (non-2x2) forwarded tables, and stats::fisher.test()
+  ## only accepts it as of R 4.7, so it isn't forwarded.
+  if (!missing(conf.int)) {
+    fwd.args$conf.int <- substitute(conf.int)
+  }
   fwd.args$conf.level <- substitute(conf.level)
   fwd.args$simulate.p.value <- substitute(simulate.p.value)
   fwd.args$B <- substitute(B)
@@ -988,6 +1016,9 @@ fisher.test <- function(x, y = NULL, workspace = 67108864, hybrid = FALSE,
                                c("two.sided", "less", "greater"))
     if (length(alternative) > 1L || is.na(alternative)) {
       stop("alternative must be \"two.sided\", \"less\", or \"greater\"")
+    }
+    if (pval.only && conf.int) {
+      stop("'pval.only' and 'conf.int' may not both be true")
     }
     if (!((length(conf.level) == 1L) && (conf.level >= 0.5**23) &&
           (!(conf.level > 1 - 1.1920928955078125e-07)))) {
@@ -1060,6 +1091,20 @@ fisher.test <- function(x, y = NULL, workspace = 67108864, hybrid = FALSE,
                             greater = fisher22_1sided_pval_ex(x11, x12, x21, x22, or/or.denom, FALSE, midp, log.p),
                             two.sided = fisher22_2sided_pval_ex(x11, x12, x21, x22, or, midp, log.p, or.denom))
     }
+    if (log.p) {
+      RVAL <- list(p.value = exp(P_OR_LNPVAL),
+                   log.p.value = P_OR_LNPVAL)
+    } else {
+      RVAL <- list(p.value = P_OR_LNPVAL)
+    }
+    if (pval.only) {
+      return(structure(c(RVAL,
+                         list(null.value = NVAL),
+                         alternative = alternative,
+                         method = METHOD,
+                         data.name = DNAME),
+                       class = "htest"))
+    }
     ESTIMATE <- c("odds ratio" = odds_ratio_22(x11, x12, x21, x22))
     if (conf.int) {
       CINT <- switch(alternative,
@@ -1067,12 +1112,6 @@ fisher.test <- function(x, y = NULL, workspace = 67108864, hybrid = FALSE,
                      greater = odds_ratio_ci_22(x11, x12, x21, x22, 1 - conf.level, 1),
                      two.sided = odds_ratio_ci_22(x11, x12, x21, x22, (1 - conf.level) / 2, (1 + conf.level) / 2))
       attr(CINT, "conf.level") <- conf.level
-    }
-    if (log.p) {
-      RVAL <- list(p.value = exp(P_OR_LNPVAL),
-                   log.p.value = P_OR_LNPVAL)
-    } else {
-      RVAL <- list(p.value = P_OR_LNPVAL)
     }
     RVAL <- c(RVAL,
               list(conf.int = if (conf.int) CINT,

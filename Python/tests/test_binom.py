@@ -166,7 +166,41 @@ def test_pbinom():
     assert exact_tests.pbinom([[[0, 1, 2], [3, 4, 5]]], 5) == pytest.approx(np.array([[[0.03125, 0.1875, 0.5], [0.8125, 0.96875, 1]]]), rel=1e-15, abs=0)
     assert exact_tests.binom.cdf([0, 1, 2], 2, [[0], [0.25], [0.5], [1]]) == pytest.approx(np.array([[1, 1, 1], [0.5625, 0.9375, 1], [0.25, 0.75, 1], [0, 0, 1]]), rel=1e-15, abs=0)
     assert exact_tests.binom.cdf([0, 1, 2], [2, 3, 4], [[0], [0.25], [0.5], [1]]) == pytest.approx(np.array([[1, 1, 1], [0.5625, 0.84375, 0.94921875], [0.25, 0.5, 0.6875], [0, 0, 0]]), rel=1e-15, abs=0)
-    # todo: test exception-throwing cases
+    # nan k returns nan (these used to hang)
+    assert math.isnan(exact_tests.pbinom(math.nan, 30, 0.4))
+    assert math.isnan(exact_tests.pbinom(math.nan, 30, 0.4, complement=True, approx=True))
+    assert math.isnan(exact_tests.pbinom(math.nan, 2**60, 0.4))
+    assert math.isnan(exact_tests.binom.logsf(math.nan, 30, 0.4))
+    got = exact_tests.pbinom([1, math.nan], 5)
+    assert got[0] == 0.1875 and math.isnan(got[1])
+    # todo: test other exception-throwing cases
+
+
+def test_dbinom_nan_k():
+    # nan k returns nan, like pbinom() and R's dbinom()
+    assert math.isnan(exact_tests.dbinom(math.nan, 30, 0.4))
+    assert math.isnan(exact_tests.dbinom(math.nan, 30, 0.4, logp=True))
+    assert math.isnan(exact_tests.dbinom(math.nan, 30, 1.0))
+    assert math.isnan(exact_tests.binom.pmf(math.nan, 30, 0.4))
+    got = exact_tests.dbinom([1, math.nan], 5, 0.5)
+    assert got[0] == 0.15625 and math.isnan(got[1])
+    got = exact_tests.binom.pmf([1, math.nan], 5, 0.0)
+    assert got[0] == 0.0 and math.isnan(got[1])
+    got = exact_tests.binom.pmf(math.nan, 5, [0.25, 0.5])
+    assert math.isnan(got[0]) and math.isnan(got[1])
+    with pytest.raises(RuntimeError):
+        exact_tests.binom.pmf(math.nan, 5, [0.25, 1.5])
+
+
+def test_dbinom_invalid_p():
+    # nan p used to hang, and other out-of-range p was not rejected
+    for p in (math.nan, -0.25, 1.5):
+        with pytest.raises(RuntimeError, match=r"p must be in \[0, 1\]"):
+            exact_tests.dbinom(3, 30, p)
+        with pytest.raises(RuntimeError, match=r"p must be in \[0, 1\]"):
+            exact_tests.binom.pmf(3, 30, p)
+        with pytest.raises(RuntimeError, match=r"p must be in \[0, 1\]"):
+            exact_tests.binom.pmf([3, 4], [30, 31], [0.25, p])
 
 
 def test_qbinom():
@@ -191,6 +225,29 @@ def test_qbinom():
     assert exact_tests.qbinom(1, 2, 1.0) == 2
     assert exact_tests.qbinom(-1000000000 * math.log(2), 999999999, logTarget=True) == 0
     assert exact_tests.qbinom(-999999998 * math.log(2), 999999999, logTarget=True) == 1
+    # p close to 1: initial guess overshoots, downward search must subtract
+    # pmf(k) before pmf(k-1).  cdf(8) = 0.99869 here.
+    assert exact_tests.qbinom(0.9962621, 223, 0.011587155344081525) == 8
+    assert exact_tests.qbinom(0.9997459, 138, 0.1151263) == 30
+    # Upper tail with tiny q (isf/iccdf used to compute 1 - q).
+    assert exact_tests.binom.isf(1e-20, 1000, 0.01) == 51
+    assert exact_tests.Binomial(n=1000, p=0.01).ilogccdf(-80.0) == 69
+    assert exact_tests.Binomial(n=1000, p=0.01).iccdf(0.9) == 6
+    for k in [40, 60, 80]:
+        sf = exact_tests.pbinom(k, 1000, 0.01, complement=True)
+        assert exact_tests.binom.isf(sf, 1000, 0.01) == k
+    # Boundary targets (qbinom(1.0) used to return an interior value, and
+    # isf(1.0) hung).
+    assert exact_tests.qbinom(1.0, 1000, 0.3) == 1000
+    assert exact_tests.qbinom(0.0, 1000, 0.3, logTarget=True) == 1000
+    assert exact_tests.binom.isf(1.0, 1000, 0.3) == 0
+    assert exact_tests.binom.isf(0.0, 1000, 0.3) == 1000
+    # Near the median for huge n (used to take up to ~60 ms).
+    n = 2 ** 50 - 1
+    assert exact_tests.qbinom(0.5, n, 0.5) == (n - 1) // 2
+    for k in [n // 2 - 30000000, n // 2 - 1000, n // 2 + 5000000]:
+        cdf = exact_tests.pbinom(k, n, 0.5)
+        assert exact_tests.qbinom(cdf, n, 0.5) == k
     # broadcast tests
     np.testing.assert_array_equal(exact_tests.qbinom([[[0, 0.2, 0.4], [0.6, 0.8, 1]]], 7), np.array([[[0, 2, 3], [4, 5, 7]]]))
     np.testing.assert_array_equal(exact_tests.binom.ppf([0, 0.5, 1], 4, [[0], [0.25], [0.5], [1]]), np.array([[0, 0, 0], [0, 1, 4], [0, 2, 4], [0, 4, 4]]))

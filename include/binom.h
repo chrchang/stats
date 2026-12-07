@@ -51,6 +51,7 @@ double LnBinomCoeff(double n, double k);
 // Assumes 0 <= k <= n <= DBL_MAX, 0 < p < 1.  Denormal p ok.
 double BinomMass(double k, double n, double p, uint32_t logp);
 
+// Pbinom() and PbinomApprox() return nan when obs_k is nan.
 double PbinomApprox(double obs_k, double n, td_real p_tdr, int32_t complement, int32_t midp, uint32_t logp);
 
 HEADER_INLINE double BinomOneSidedP(double obs_k, double n, td_real p_tdr, uint32_t succ_is_greater_alt, int32_t midp, uint32_t logp) {
@@ -63,15 +64,24 @@ HEADER_INLINE double BinomOneSidedP(double obs_k, double n, td_real p_tdr, uint3
 
 double Pbinom(double obs_k, double n, td_real p_tdr, int32_t complement, uint32_t logp);
 
-int64_t Qbinom(dd_real targetp_or_lnp_ddr, int64_t n, td_real succp_tdr, uint32_t log_target);
+// If upper_tail is false, returns the smallest k for which cdf(k) >= targetp
+// (or exp(target_lnp)).  If upper_tail is true, returns the smallest k for
+// which P(X > k) <= targetp; this is accurate even when targetp is tiny.
+int64_t Qbinom(dd_real targetp_or_lnp_ddr, int64_t n, td_real succp_tdr, uint32_t log_target, uint32_t upper_tail);
 
-HEADER_INLINE int64_t QbinomHalfUlp(dd_real targetp_or_lnp_ddr, int64_t n, td_real succp_tdr, uint32_t log_target) {
+// Nudges the target by half an ulp in the direction that makes an exact tie
+// resolve as in R (down for the lower tail, up for the upper tail) before
+// calling Qbinom().
+HEADER_INLINE int64_t QbinomHalfUlp(dd_real targetp_or_lnp_ddr, int64_t n, td_real succp_tdr, uint32_t log_target, uint32_t upper_tail) {
+  // Exact boundary values (p = 0 or 1, ln p = 0 or -inf) are not nudged; the
+  // callee maps them to the ends of the support.
   const double dxx = fabs(targetp_or_lnp_ddr.x[0]);
-  if (dxx > DBL_MIN) {
+  const uint32_t is_boundary = log_target? (dxx == INFINITY_D) : (targetp_or_lnp_ddr.x[0] == 1.0);
+  if ((dxx > DBL_MIN) && (!is_boundary)) {
     const double half_ulp = 0.5 * (dxx - prev_float64(dxx));
-    targetp_or_lnp_ddr = ddr_subd(targetp_or_lnp_ddr, half_ulp);
+    targetp_or_lnp_ddr = ddr_addd(targetp_or_lnp_ddr, upper_tail? half_ulp : -half_ulp);
   }
-  return Qbinom(targetp_or_lnp_ddr, n, succp_tdr, log_target);
+  return Qbinom(targetp_or_lnp_ddr, n, succp_tdr, log_target, upper_tail);
 }
 
 double BinomTwoSidedP(int64_t obs_succ, int64_t obs_tot, td_real p_tdr, int32_t midp, uint32_t logp);

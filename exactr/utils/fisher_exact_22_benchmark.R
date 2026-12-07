@@ -5,19 +5,26 @@ source(file.path(.script_dir, "common.R"))
 description <- "This collects 2x2 two-sided benchmark results for exactr::fisher.test() and
 stats::fisher.test(), with conf.int=FALSE.  (Both functions still compute the
 conditional MLE odds ratio; see odds_ratio_benchmark.R for conf.int=TRUE.)
-stats::fisher.test() is skipped for n >= 2^max_stats_exp."
+pval.only=TRUE, which skips the odds ratio, is also timed for exactr, and for
+stats on R >= 4.7.  stats::fisher.test() is skipped for n >= 2^max_stats_exp."
 
 fisher_exact_22_benchmark <- function(ab, ac, z, pow2s, num_trials_per_pow2, max_stats_exp) {
   warmup <- exactr::fisher.test(matrix(1, 2, 2))
   warmup <- stats::fisher.test(matrix(1, 2, 2))
+  has_pval_only <- "pval.only" %in% names(formals(stats::fisher.test))
   for (pow2 in pow2s) {
     n <- 2^pow2 - 1
     x <- matrix(make_22_table(n, ab, ac, z), nrow = 2, byrow = TRUE)
     secs_base <- seconds_per_iter(function() exactr::fisher.test(x, conf.int = FALSE), num_trials_per_pow2)
-    print_str <- paste0("n=(2^", pow2, ")-1: base=", format_g3(secs_base))
+    secs_base_pval_only <- seconds_per_iter(function() exactr::fisher.test(x, pval.only = TRUE), num_trials_per_pow2)
+    print_str <- paste0("n=(2^", pow2, ")-1: base=", format_g3(secs_base), "  basePvalOnly=", format_g3(secs_base_pval_only))
     if (pow2 < max_stats_exp) {
       secs_stats <- seconds_per_iter(function() stats::fisher.test(x, conf.int = FALSE), num_trials_per_pow2)
       print_str <- paste0(print_str, "  stats=", format_g3(secs_stats))
+      if (has_pval_only) {
+        secs_pval_only <- seconds_per_iter(function() stats::fisher.test(x, pval.only = TRUE), num_trials_per_pow2)
+        print_str <- paste0(print_str, "  statsPvalOnly=", format_g3(secs_pval_only))
+      }
     }
     cat(print_str, " sec/iter\n", sep = "")
   }

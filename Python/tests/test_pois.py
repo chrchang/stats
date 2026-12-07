@@ -66,6 +66,14 @@ ppois_cases = [
     (5000100000, 5e9, True, True, -2.5427614870316204),
     ]
 
+def test_dpois_nan_k():
+    # nan k returns nan, like ppois() and R's dpois()
+    assert math.isnan(exact_tests.dpois(math.nan, 3.0))
+    assert math.isnan(exact_tests.dpois(math.nan, 3.0, logp=True))
+    assert math.isnan(exact_tests.poisson.pmf(math.nan, 0.0))
+    got = exact_tests.dpois([0, math.nan], 0.0)
+    assert got[0] == 1.0 and math.isnan(got[1])
+
 def test_ppois():
     for k, mu, complement, logp, want in ppois_cases:
         got = exact_tests.ppois(k, mu, complement=complement, logp=logp)

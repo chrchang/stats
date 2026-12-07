@@ -16,7 +16,8 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-// Internal interface to the network algorithm used by Fisher3xkLnPEx().
+// Internal interface to the network algorithm used by Fisher2xkPEx(),
+// Fisher3xkPEx() and FisherRxcPEx().
 
 #include "fisher.h"
 
@@ -42,11 +43,14 @@ enum {
 // zero totals).  Tables count as at least as extreme when their probability is
 // <= the observed table's; ties are resolved exactly, and count half with
 // midp.  Returns NaN with *status_out != kFisherNetOk on failure.
-// mem_limit_bytes bounds the main workspace (see Fisher3xkLnPEx()); 0 means no
+// If refine is set, the pass also tracks 1 - p (the tables more probable than
+// the observed one), and log(p) above 0.5 is computed as log1p(-(1 - p)) for
+// good relative accuracy.
+// mem_limit_bytes bounds the main workspace (see Fisher3xkPEx()); 0 means no
 // limit, which is dangerous (see the warning there).  check_fn may be null.
 // Thread-safe: each call has its own workspace (so concurrent calls can use up
 // to mem_limit_bytes each).
-double FisherNetworkLnP(const int32_t* obs, uint32_t row_ct, uint32_t col_ct, uint32_t midp, uint64_t mem_limit_bytes, FisherCheckFn check_fn, void* check_arg, uint32_t* status_out);
+double FisherNetworkLnP(const int32_t* obs, uint32_t row_ct, uint32_t col_ct, uint32_t midp, uint32_t refine, uint64_t mem_limit_bytes, FisherCheckFn check_fn, void* check_arg, uint32_t* status_out);
 
 #ifdef __cplusplus
 }

@@ -142,6 +142,7 @@ static size_t g_seg_t = 0;
 // weight-balanced segment merge (measured neutral-to-slower)
 static int g_seg_w = 0;
 static uint32_t g_gcheck = 0;       // verify group-skip tails by brute force
+static uint32_t g_force_comp = 0;   // with refine, always use the tracked complement
 static const char* g_order_spec = nullptr;
 #endif
 // Last-stage tails stop once the remaining terms are below this fraction of
@@ -445,6 +446,19 @@ struct NetStruct {
   DoubleVec mode_d;
   IntVec cb;             // ConcentrateBound() scratch
   int* ibuf;             // Core()'s copies of the table and its margins
+
+  // ---- complement tracking (want_comp) ----
+  // For log(p) with p near 1, which needs 1 - p to good relative accuracy:
+  // cacc accumulates the mass of the tables strictly more probable than the
+  // observed one, and tacc the mass of the exact ties, both in acc's scaling
+  // (relative to the observed table's probability).  Every place that counts
+  // part of a mother's list against some completions also adds the part that
+  // doesn't count, from suffix sums or direct sums (never as a difference).
+  uint32_t want_comp;
+  Acc cacc, tacc;
+  DoubleVec csuf;        // this mother's suffix sums
+  DoubleVec wpre;        // deferred last stage: leaf-weight prefix sums
+  ddu_real lnscale;      // log of the observed table's probability
 };
 
 static BoolErr NetFail(Net* net, uint32_t code) {
@@ -1692,15 +1706,18 @@ static BoolErr BoundsLazy(Net* net, Node* nd, const int* c, int m) {
   for (int i = 0; i < NR; ++i) {
     N += nd->r[i];
   }
+  // (The whole sum must stay in double-double: logt is ~N log N, so dropping
+  // the low words would cost ~1e-12 relative accuracy in every closed-form
+  // count that uses it.)
   ddu_real t = DLF(net, N);
   for (int i = 0; i < NR; ++i) {
     t = ddu_sub(t, DLF(net, nd->r[i]));
   }
+  for (int j = 0; j < m; ++j) {
+    t = ddu_sub(t, DLF(net, c[j]));
+  }
   nd->logt = t.x[0];
   nd->logtl = t.x[1];
-  for (int j = 0; j < m; ++j) {
-    nd->logt -= net->LF[c[j]];
-  }
   nd->have_bounds = 1;
   return 0;
 }
@@ -1718,6 +1735,7 @@ typedef struct LastCtxStruct {
   const Entry* srt;
   size_t n;
   const double* cum;
+  const double* csuf;   // suffix sums (want_comp)
   double cum0;   // subtracted from cum[] (for a sub-range of the mother list)
   double pmax, pmin, cum_all, vobs, thr;
   double pmaxl, vobsl;   // low parts
@@ -1752,12 +1770,14 @@ static inline ddu_real LogTotD(const Net* net, const LastCtx* L, int j, long lon
 }
 // Resolve the entries srt[q0..) whose value is inside the tie window at a leaf
 // with completion value tvD and completion hash leafh; adds their
-// contributions (scale w relative to the list's cum scaling).
-static void ResolveWindow(Net* net, LastCtx* L, size_t q0, double lim_win, ddu_real tvD, uint64_t leafh, double w) {
+// contributions (scale w relative to the list's cum scaling).  Returns the
+// index of the first entry past the window.
+static size_t ResolveWindow(Net* net, LastCtx* L, size_t q0, double lim_win, ddu_real tvD, uint64_t leafh, double w) {
   const ddu_real pmaxD = ddu_make(L->pmax, L->pmaxl);
   const ddu_real vobsD = ddu_make(L->vobs, L->vobsl);
   const double eps = net->kTieEpsDD;
-  for (size_t q = q0; (q < L->n) && (L->srt[q].v <= lim_win); ++q) {
+  size_t q = q0;
+  for (; (q < L->n) && (L->srt[q].v <= lim_win); ++q) {
     const Entry* e = &L->srt[q];
     const double wt = e->f * ddu_exp_to_double(ddu_sub(ddu_make(e->v, e->vl), pmaxD));
     const ddu_real diff = ddu_sub(ddu_add(ddu_make(e->v, e->vl), tvD), vobsD);
@@ -1767,16 +1787,22 @@ static void ResolveWindow(Net* net, LastCtx* L, size_t q0, double lim_win, ddu_r
     if (fabs(d) > eps) {
       if (d < 0.) {
         AccAdd(L->acc, w * wt);
+      } else if (net->want_comp) {
+        AccAdd(&net->cacc, w * wt);
       }
       continue;
     }
     // inside the margin: a tie iff the factorial products are equal
     if (e->h + leafh != L->obs_h) {
       NetFail(net, kFisherNetUnsupported);
-      return;
+      return q;
     }
     AccAdd(L->acc, w * L->tie_w * wt);
+    if (net->want_comp) {
+      AccAdd(&net->tacc, w * wt);
+    }
   }
+  return q;
 }
 // max over d[0..j-1] (sum m) of -sum g; mode written to md
 static double GroupMax(const Net* net, const LastCtx* L, int j, long long m, int* md) {
@@ -1940,6 +1966,35 @@ static inline ddu_real L2TVD(const Net* net, const LastCtx* L, double fixed, dou
 static inline double L2WX(const Net* net, const LastCtx* L, ddu_real baseD, long long m, int x) {
   return ddu_exp_to_double(ddu_sub(ddu_sub(baseD, GiD(net, L, 1, x)), GiD(net, L, 0, S_CAST(int, (m - x)))));
 }
+// want_comp: leaves x = xa, xa + dir, ..., xb (moving away from the mode) at
+// which no past value counts: every completion is more probable than the
+// observed table.  Adds cum_all times their weights.  (The weights decrease
+// away from the mode, so the sum can stop once the rest is negligible.)
+static void CompLeafRun(Net* net, const LastCtx* L, ddu_real baseD, long long m, int xa, int xb, int dir) {
+  const int r0 = L->r[0];
+  const int r1 = L->r[1];
+  double w = L2WX(net, L, baseD, m, xa);
+  double sum = 0.;
+  int since = 0;
+  for (int x = xa; ; x += dir) {
+    sum += w;
+    if (x == xb) {
+      break;
+    }
+    const double ratio = (dir > 0)? (S_CAST(double, (r1 - x)) * (m - x) / (S_CAST(double, (x + 1)) * (r0 - m + x + 1))) : (S_CAST(double, x) * (r0 - m + x) / (S_CAST(double, (r1 - x + 1)) * (m - x + 1)));
+    if ((ratio < 1.) && (w * ratio < 1e-17 * sum * (1. - ratio))) {
+      break;
+    }
+    if (++since >= 64) {
+      w = L2WX(net, L, baseD, m, x + dir);
+      since = 0;
+    } else {
+      w *= ratio;
+    }
+  }
+  AccAdd(&net->cacc, sum * L->cum_all);
+}
+
 // j == 2 level: leaves along x = d[1] outward from the mode x0. tv(x) is
 // concave in x, so moving outward tv falls, the count threshold thr - tv rises
 // (lo only advances), and the weight w = exp(pmax + tv - vobs) follows
@@ -1968,7 +2023,11 @@ static void Level2Fast(Net* net, LastCtx* L, long long m, double fixed, double f
     // value fails
     if (L->pmin + tv > L->thr) {
       if (L->pmin + L2TV(net, L, fixed, m, xend) > L->thr) {
-        continue;  // nothing counts
+        // nothing counts
+        if (net->want_comp) {
+          CompLeafRun(net, L, baseD, m, x, xend, dir);
+        }
+        continue;
       }
       int bad = x;  // P(bad) false, P(good) true
       int good = xend;
@@ -2022,6 +2081,10 @@ static void Level2Fast(Net* net, LastCtx* L, long long m, double fixed, double f
       }
       L->xc[di] = good;
       L->have_xc[di] = 1;
+      if (net->want_comp) {
+        // the skipped leaves x .. good - dir
+        CompLeafRun(net, L, baseD, m, x, good - dir, dir);
+      }
       x = good;
       tv = L2TV(net, L, fixed, m, x);
     }
@@ -2054,11 +2117,15 @@ static void Level2Fast(Net* net, LastCtx* L, long long m, double fixed, double f
           if (lo) {
             AccAdd(L->acc, w * (L->cum[lo] - L->cum0));
           }
+          size_t hi = lo;
           if ((lo < L->n) && (L->srt[lo].v <= L->thr - tv)) {
-            ResolveWindow(net, L, lo, L->thr - tv, L2TVD(net, L, fixed, fixedl, m, x), leafh, w);
+            hi = ResolveWindow(net, L, lo, L->thr - tv, L2TVD(net, L, fixed, fixedl, m, x), leafh, w);
             if (net->err) {
               return;
             }
+          }
+          if (net->want_comp && (hi < L->n)) {
+            AccAdd(&net->cacc, w * L->csuf[hi]);
           }
         }
       }
@@ -2236,8 +2303,12 @@ static int LastLevel(Net* net, LastCtx* L, int j, long long m, double fixed, dou
       if (lo) {
         AccAdd(L->acc, w * (L->cum[lo] - L->cum0));
       }
+      size_t hi = lo;
       if ((lo < L->n) && (L->srt[lo].v <= L->thr - tv)) {
-        ResolveWindow(net, L, lo, L->thr - tv, tvD, leafh, w);
+        hi = ResolveWindow(net, L, lo, L->thr - tv, tvD, leafh, w);
+      }
+      if (net->want_comp && (hi < L->n) && (!net->err)) {
+        AccAdd(&net->cacc, w * L->csuf[hi]);
       }
     }
     return L->pmax + tv <= L->vobs - kTieEps;
@@ -2249,7 +2320,11 @@ static int LastLevel(Net* net, LastCtx* L, int j, long long m, double fixed, dou
     return 1;
   }
   if ((j != 2) && (L->pmin + fixed + GroupMin(net, L, j, m) > L->thr)) {
-    return 0;  // nothing counts
+    // nothing counts
+    if (net->want_comp) {
+      AccAdd(&net->cacc, ddu_exp_to_double(ddu_sub(ddu_add(ddu_add(ddu_make(L->pmax, L->pmaxl), ddu_make(fixed, fixedl)), LogTotD(net, L, j, m)), ddu_make(L->vobs, L->vobsl))) * L->cum_all);
+    }
+    return 0;
   }
   const int x0 = md[j - 1];
   if (j == 2) {
@@ -2751,6 +2826,7 @@ typedef struct StageCtxStruct {
   const Entry* srt;
   size_t nsrt;
   const double* cum;
+  const double* csuf;   // suffix sums (want_comp)
   double pmax, v0;
   ddu_real pmaxD;
   uint32_t single;
@@ -2886,6 +2962,10 @@ static int Body(StageCtx* sc) {
   }
   if (pre) {
     AccAdd(sc->acc, ddu_exp_to_double(ddu_sub(ddu_add(ddu_add(sc->pmaxD, colvD), ddu_make(dn->logt, dn->logtl)), ddu_make(vobs, sc->vobsl))) * sc->cum[pre]);
+  }
+  if (net->want_comp && (keep_end < nsrt)) {
+    // dropped: every completion is more probable
+    AccAdd(&net->cacc, ddu_exp_to_double(ddu_sub(ddu_add(ddu_add(sc->pmaxD, colvD), ddu_make(dn->logt, dn->logtl)), ddu_make(vobs, sc->vobsl))) * sc->csuf[keep_end]);
   }
   if (keep_end > pre) {
     RunVec* rv = &net->druns.p[di];
@@ -3167,10 +3247,11 @@ static void SwapNodeVecs(NodeVec* a, NodeVec* b) {
 
 // (entry, leaf) pair inside the tie window in the deferred last stage: exact
 // resolution.  Returns the pair's weight factor (tie_w for a tie, 1 if the
-// table counts, 0 if not); on failure, net->err is set.
-static double ResolveDeferred(Net* net, const Entry* e, const Run* R, const LeafRec* lr, uint64_t obs_h, double vobs, double vobsl, double tie_w) {
+// table counts, 0 if not), and sets *is_tie_ptr; on failure, net->err is set.
+static double ResolveDeferred(Net* net, const Entry* e, const Run* R, const LeafRec* lr, uint64_t obs_h, double vobs, double vobsl, double tie_w, uint32_t* is_tie_ptr) {
   const ddu_real diff = ddu_sub(ddu_add(ddu_add(ddu_make(e->v, e->vl), ddu_make(R->colv, R->colvl)), ddu_make(lr->tv, lr->tvl)), ddu_make(vobs, vobsl));
   const double d = ddu_to_double(diff);
+  *is_tie_ptr = 0;
   // outside the margin, the sign of d is reliable whatever the hashes say
   if (fabs(d) > net->kTieEpsDD) {
     return (d < 0.)? 1. : 0.;
@@ -3180,6 +3261,7 @@ static double ResolveDeferred(Net* net, const Entry* e, const Run* R, const Leaf
     NetFail(net, kFisherNetUnsupported);
     return 0.;
   }
+  *is_tie_ptr = 1;
   return tie_w;
 }
 static inline size_t LeafBucket(double x, double qmin, double qinv, size_t qnb) {
@@ -3244,6 +3326,9 @@ static void ApplyDebugEnv(void) {
   }
   if (getenv("GCHECK")) {
     g_gcheck = 1;
+  }
+  if (getenv("FORCE_COMP")) {
+    g_force_comp = 1;
   }
   g_order_spec = getenv("NET_ORDER");
 }
@@ -3537,6 +3622,21 @@ static double Core(Net* net, const int32_t* tin, int nr, int nc) {
         for (size_t q = nl; q-- > 0; ) {
           wsuf[q] = wsuf[q + 1] + lvbuf[q].w;
         }
+        double* wpre = nullptr;
+        if (net->want_comp) {
+          if (DoubleVecAssign(net, &net->wpre, nl + 1)) {
+            return 0.;
+          }
+          wpre = net->wpre.p;
+          Acc pa;
+          pa.s = 0.;
+          pa.comp = 0.;
+          wpre[0] = 0.;
+          for (size_t q = 0; q < nl; ++q) {
+            AccAdd(&pa, lvbuf[q].w);
+            wpre[q + 1] = AccGet(&pa);
+          }
+        }
         const double win = 2. * kTieEps;
         // bucket index over the thresholds: qb[b] = first threshold index
         // whose bucket is >= b (bucket monotone in q)
@@ -3564,6 +3664,51 @@ static double Core(Net* net, const int32_t* tin, int nr, int nc) {
           const double xmax = me[R->hi - 1].v + colv;
           if (Poll(net, R->hi - R->lo)) {
             return 0.;
+          }
+          uint32_t is_tie;
+          if (wpre) {
+            // complement tracking: walk the run's entries.  Entry e counts at
+            // leaves with threshold >= its value; leaves whose threshold is
+            // more than win below it make the table more probable; the ones
+            // in between are resolved.
+            double sum = 0.;
+            double csum = 0.;
+            double tsum = 0.;
+            for (uint32_t e = R->lo; e < R->hi; ++e) {
+              const double xv = me[e].v + colv;
+              size_t idx;
+              if (xv > qmax) {
+                idx = nl;
+              } else {
+                idx = (xv <= qmin)? 0 : qb[LeafBucket(xv, qmin, qinv, qnb)];
+                while (lvbuf[idx].q < xv) {
+                  ++idx;
+                }
+              }
+              const double we = M->wv[e];
+              sum += we * wsuf[idx];
+              size_t l = idx;
+              while ((l > 0) && (lvbuf[l - 1].q >= xv - win)) {
+                --l;
+                const double f = ResolveDeferred(net, &me[e], R, &lvbuf[l], obs_h, vobs, vobsl, tie_w, &is_tie);
+                const double wl = lvbuf[l].w * we;
+                if (is_tie) {
+                  tsum += wl;
+                } else if (f == 0.) {
+                  csum += wl;
+                }
+                sum += f * wl;
+              }
+              if (net->err) {
+                return 0.;
+              }
+              csum += we * wpre[l];
+            }
+            const double scale = ddu_exp_to_double(ddu_sub(ddu_add(ddu_make(M->pmaxv, M->pmaxvl), ddu_make(R->colv, R->colvl)), pmaxnD));
+            AccAdd(&acc, sum * scale);
+            AccAdd(&net->cacc, csum * scale);
+            AccAdd(&net->tacc, tsum * scale);
+            continue;
           }
           const size_t i0 = FirstLeafGe(lvbuf, nl, xmin - win);
           if (i0 == nl) {
@@ -3594,7 +3739,7 @@ static double Core(Net* net, const int32_t* tin, int nr, int nc) {
               }
               sum += M->wv[e] * wsuf[idx];
               for (size_t l = idx; (l-- > 0) && (lvbuf[l].q >= xv - win); ) {
-                const double f = ResolveDeferred(net, &me[e], R, &lvbuf[l], obs_h, vobs, vobsl, tie_w);
+                const double f = ResolveDeferred(net, &me[e], R, &lvbuf[l], obs_h, vobs, vobsl, tie_w, &is_tie);
                 if (f != 0.) {
                   sum += f * lvbuf[l].w * M->wv[e];
                 }
@@ -3629,7 +3774,7 @@ static double Core(Net* net, const int32_t* tin, int nr, int nc) {
               }
               sum += lvbuf[l].w * (M->cumv[pos] - M->cumv[R->lo]);
               for (size_t e = pos; (e < R->hi) && (me[e].v + colv <= q + win); ++e) {
-                const double f = ResolveDeferred(net, &me[e], R, &lvbuf[l], obs_h, vobs, vobsl, tie_w);
+                const double f = ResolveDeferred(net, &me[e], R, &lvbuf[l], obs_h, vobs, vobsl, tie_w, &is_tie);
                 if (f != 0.) {
                   sum += f * lvbuf[l].w * M->wv[e];
                 }
@@ -3643,7 +3788,7 @@ static double Core(Net* net, const int32_t* tin, int nr, int nc) {
             // window (q < x <= q + win), which are resolved
             for (size_t l = i1; (l < nl) && (lvbuf[l].q < xmax); ++l) {
               for (uint32_t e = R->hi; (e-- > R->lo) && (me[e].v + colv > lvbuf[l].q); ) {
-                const double f = ResolveDeferred(net, &me[e], R, &lvbuf[l], obs_h, vobs, vobsl, tie_w);
+                const double f = ResolveDeferred(net, &me[e], R, &lvbuf[l], obs_h, vobs, vobsl, tie_w, &is_tie);
                 sum -= (1. - f) * lvbuf[l].w * M->wv[e];
               }
               if (net->err) {
@@ -3677,6 +3822,21 @@ static double Core(Net* net, const int32_t* tin, int nr, int nc) {
         for (size_t q = 0; q < nsrt; ++q) {
           AccAdd(&ca, srt[q].f * ddu_exp_to_double(ddu_sub(ddu_make(srt[q].v, srt[q].vl), pmaxD)));
           cum[q + 1] = AccGet(&ca);
+        }
+      }
+      double* csuf = nullptr;
+      if (net->want_comp) {
+        if (DoubleVecAssign(net, &net->csuf, nsrt + 1)) {
+          return 0.;
+        }
+        csuf = net->csuf.p;
+        Acc ca;
+        ca.s = 0.;
+        ca.comp = 0.;
+        csuf[nsrt] = 0.;
+        for (size_t q = nsrt; q-- > 0; ) {
+          AccAdd(&ca, srt[q].f * ddu_exp_to_double(ddu_sub(ddu_make(srt[q].v, srt[q].vl), pmaxD)));
+          csuf[q] = AccGet(&ca);
         }
       }
       if (Poll(net, nsrt)) {
@@ -3714,6 +3874,7 @@ static double Core(Net* net, const int32_t* tin, int nr, int nc) {
         L.srt = srt;
         L.n = nsrt;
         L.cum = cum;
+        L.csuf = csuf;
         L.pmax = pmax;
         L.pmaxl = pmaxD.x[1];
         L.pmin = srt[0].v;
@@ -3769,6 +3930,7 @@ static double Core(Net* net, const int32_t* tin, int nr, int nc) {
       sc.srt = srt;
       sc.nsrt = nsrt;
       sc.cum = cum;
+      sc.csuf = csuf;
       sc.pmax = pmax;
       sc.pmaxD = pmaxD;
       sc.single = (nsrt == 1);
@@ -3906,7 +4068,15 @@ static double Core(Net* net, const int32_t* tin, int nr, int nc) {
     }
   }
   net->out_arena = nullptr;
+  net->lnscale = ddu_add(vobsD, cnD);
   const double Ssum = AccGet(&acc);
+#ifdef FISHER_DEBUG_OVERRIDES
+  if (net->want_comp && getenv("COMP_CHECK")) {
+    // counted + more probable + uncounted part of the ties = total
+    const double tot = Ssum + AccGet(&net->cacc) + (1. - tie_w) * AccGet(&net->tacc);
+    fprintf(stderr, "COMP_CHECK rel_err %.3g\n", tot * ddu_exp_to_double(net->lnscale) - 1.);
+  }
+#endif
   const ddu_real lnpD = ddu_add(ddu_add(ddu_make(log(Ssum), 0.), vobsD), cnD);
   return MINV(0., ddu_to_double(lnpD));
 }
@@ -3937,6 +4107,8 @@ static void NetDestroy(Net* net) {
   U32VecFree(&net->bidx);
   LeafVecFree(&net->lvbuf);
   DoubleVecFree(&net->wsuf);
+  DoubleVecFree(&net->csuf);
+  DoubleVecFree(&net->wpre);
   U32VecFree(&net->qb);
   FlushOrdVecFree(&net->ord);
   IntVecFree(&net->mode_i);
@@ -3945,7 +4117,10 @@ static void NetDestroy(Net* net) {
   free(net->ibuf);
 }
 
-double FisherNetworkLnP(const int32_t* obs, uint32_t row_ct, uint32_t col_ct, uint32_t midp, uint64_t mem_limit_bytes, FisherCheckFn check_fn, void* check_arg, uint32_t* status_out) {
+// One network evaluation.  With want_comp, *comp_ptr is set to 1 - p: the
+// probability of the tables strictly more probable than the observed one,
+// plus half the ties' with midp.
+static double NetRun(const int32_t* obs, uint32_t row_ct, uint32_t col_ct, uint32_t midp, uint32_t want_comp, uint64_t mem_limit_bytes, FisherCheckFn check_fn, void* check_arg, uint32_t* status_out, double* comp_ptr) {
 #ifdef FISHER_DEBUG_OVERRIDES
   ApplyDebugEnv();
 #endif
@@ -3955,6 +4130,7 @@ double FisherNetworkLnP(const int32_t* obs, uint32_t row_ct, uint32_t col_ct, ui
     return S_CAST(double, NAN);
   }
   net->midp = (midp != 0);
+  net->want_comp = want_comp;
   net->check_fn = check_fn;
   net->check_arg = check_arg;
   net->mem_limit = mem_limit_bytes? S_CAST(size_t, MINV(mem_limit_bytes, S_CAST(uint64_t, SIZE_MAX))) : SIZE_MAX;
@@ -3965,10 +4141,43 @@ double FisherNetworkLnP(const int32_t* obs, uint32_t row_ct, uint32_t col_ct, ui
   const uint32_t status = net->err;
   if (status) {
     lnp = S_CAST(double, NAN);
+  } else if (want_comp) {
+    // (lnscale is still zero after Core()'s early returns, where the
+    // accumulators are also zero.)
+    const double rel = AccGet(&net->cacc) + (midp? (0.5 * AccGet(&net->tacc)) : 0.);
+    *comp_ptr = rel * ddu_exp_to_double(net->lnscale);
   }
   NetDestroy(net);
   free(net);
   *status_out = status;
+  return lnp;
+}
+
+// Above this log-p-value, log(p) is computed as log1p(-(1 - p)) when refine
+// is set.  The main sum's p has up to ~16 ULPs of relative error (Dec 2026
+// measurements, totals up to 12000), which log(p) turns into at most 64 ulps
+// of log(p) below this; the tracked 1 - p has similar relative error,
+// amplified by (1 - p) / (p |log(p)|) <= 1.13 in log1p(-(1 - p)) above it.
+// (Matches kFisherRefineMinLnP in fisher.cc.)
+static const double kFisherNetRefineMinLnP = -0.25;
+
+double FisherNetworkLnP(const int32_t* obs, uint32_t row_ct, uint32_t col_ct, uint32_t midp, uint32_t refine, uint64_t mem_limit_bytes, FisherCheckFn check_fn, void* check_arg, uint32_t* status_out) {
+  // With refine, a single pass tracks the complement alongside the usual sum.
+  // That usually costs 0-15% extra, but up to ~2x on large-total tables with
+  // small p-values, where Level2Fast() skips the most leaves; so the callers
+  // in fisher.cc only pass refine when a chi-square estimate says p may be
+  // large, and rerun with it otherwise if p turns out to be above
+  // kFisherNetRefineMinLnP.
+  double comp = 0.;
+  double lnp = NetRun(obs, row_ct, col_ct, midp, refine, mem_limit_bytes, check_fn, check_arg, status_out, &comp);
+  if (refine && (*status_out == kFisherNetOk) && (lnp > kFisherNetRefineMinLnP)) {
+    lnp = log1p(-comp);
+  }
+#ifdef FISHER_DEBUG_OVERRIDES
+  if (g_force_comp && refine && (*status_out == kFisherNetOk)) {
+    lnp = log1p(-comp);
+  }
+#endif
   return lnp;
 }
 

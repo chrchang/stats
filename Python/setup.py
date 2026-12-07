@@ -20,6 +20,7 @@ ext_modules = [
                          "src/include/fisher_network.cc",
                          "src/include/hypergeom.cc",
                          "src/include/hypergeom_detail.cc",
+                         "src/include/hypergeom_uniform.cc",
                          "src/include/nchypergeom_fisher.cc",
                          "src/include/pois.cc",
                          "src/include/plink2_base.cc",
@@ -39,7 +40,7 @@ with open("README.md", "r", encoding="utf-8") as fh:
 
 setuptools.setup(
     name="exact_tests",
-    version="0.11.2",
+    version="0.12.0",
     author="Christopher Chang",
     author_email="chrchang@alumni.caltech.edu",
     description="Accurate and efficient binomial, Poisson, Hardy-Weinberg equilibrium, and Fisher's exact tests, along with associated distributions.",

@@ -13,7 +13,8 @@ fisher.test(
   control = list(),
   or = 1,
   alternative = "two.sided",
-  conf.int = TRUE,
+  pval.only = FALSE,
+  conf.int = !pval.only,
   conf.level = 0.95,
   simulate.p.value = FALSE,
   B = 2000,
@@ -68,8 +69,14 @@ Only used in the 2x2 case.}
 "\code{two.sided}", "\code{greater}" or "\code{less}".  You can specify just the initial
 letter.  Only used in the 2x2 case.}
 
+\item{pval.only}{logical indicating if only the p-value (and, in the 2x2
+case, the null odds ratio) should be returned.  In the 2x2 case, this
+skips the conditional MLE odds ratio computation.  Matches the R 4.7
+stats::fisher.test() option of the same name.}
+
 \item{conf.int}{logical indicating if a confidence interval for the odds
-ratio in a 2x2 table should be computed (and returned).}
+ratio in a 2x2 table should be computed (and returned).  Defaults to
+\code{!pval.only}; may not be TRUE if \code{pval.only} is TRUE.}
 
 \item{conf.level}{confidence level for the returned confidence interval.
 Only used in the 2x2 case and if \code{conf.int = TRUE}.}
@@ -100,7 +107,7 @@ A list with class "\code{htest}" containing the following components:
 \item{p.value}{the p- or midp-value of the test.}
 \item{log.p.value}{the log-p- or log-midp-value of the test.  Only present if argument \code{log.p = TRUE}.}
 \item{conf.int}{a confidence interval for the odds ratio.  Only present in the 2x2 case and if argument \code{conf.int = TRUE}.}
-\item{estimate}{an estimate of the odds ratio.  Note that the \emph{conditional} Maximum Likelihood Estimate (MLE) rather than the unconditional MLE (the sample odds ratio) is used.  Only present in the 2x2 case.}
+\item{estimate}{an estimate of the odds ratio.  Note that the \emph{conditional} Maximum Likelihood Estimate (MLE) rather than the unconditional MLE (the sample odds ratio) is used.  Only present in the 2x2 case, and if argument \code{pval.only = FALSE}.}
 \item{null.value}{the odds ratio under the null, \code{or}.  Only present in the 2x2 case.}
 \item{alternative}{a character string describing the alternative hypothesis.}
 \item{method}{character string starting with "\verb{Fisher's Exact Test for Count Data}".}

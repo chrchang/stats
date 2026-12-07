@@ -3,8 +3,8 @@
 source(file.path(.script_dir, "common.R"))
 
 description <- "This collects two-sided benchmark results for exactr::binom.test() and
-stats::binom.test().  The latter allocates O(n) memory, so it is skipped for
-n >= 2^max_stats_exp."
+stats::binom.test().  Before R 4.7, the latter allocated O(n) memory; pass
+--max-stats-exp 27 to skip it for n >= 2^27 there."
 
 binomtest_benchmark <- function(p, z, pow2s, num_trials_per_pow2, max_stats_exp) {
   pq <- p * (1 - p)
@@ -39,7 +39,7 @@ main <- function() {
          help = "Test n=2**<these values> - 1."),
     list(short = "n", long = "number", type = "integer", default = 10L,
          help = "Number of trials per power-of-2 tier."),
-    list(short = "m", long = "max-stats-exp", type = "integer", default = 27L,
+    list(short = "m", long = "max-stats-exp", type = "integer", default = 53L,
          help = "Skip stats::binom.test() for n >= 2**<this value>.")))
   binomtest_benchmark(cmd_args$succ_prob,
                       cmd_args$z_score,

@@ -7,8 +7,8 @@ description <- "Checks exactr::binom.test() and (if log.p=FALSE and n < 2^max_st
 stats::binom.test()'s two-sided p-value accuracy against a simple MPFR-based
 implementation (slow!).
 
-stats::binom.test() allocates O(n) memory in the two-sided case, so it is
-skipped for larger n."
+Before R 4.7, stats::binom.test() allocated O(n) memory in the two-sided case;
+pass --max-stats-exp 27 to skip it for larger n there."
 
 binomtest_accuracy_test <- function(p, z, pow2s, num_trials_per_pow2, bits, logp, max_stats_exp) {
   pq <- p * (1 - p)
@@ -66,7 +66,7 @@ main <- function() {
          help = "MPFR precision."),
     list(short = "l", long = "logp", type = "flag",
          help = "Test log.p=TRUE (disables stats)."),
-    list(short = "m", long = "max-stats-exp", type = "integer", default = 27L,
+    list(short = "m", long = "max-stats-exp", type = "integer", default = 53L,
          help = "Skip stats::binom.test() for n >= 2**<this value>."),
     list(short = "s", long = "seed", type = "integer", default = 1L,
          help = "RNG seed.")))

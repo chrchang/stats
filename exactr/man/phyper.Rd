@@ -12,7 +12,8 @@ without replacement from an urn which contains both black and white balls.}
 
 \item{m}{the number of white balls in the urn.}
 
-\item{n}{the number of black balls in the urn.}
+\item{n}{the number of black balls in the urn; m+n can be as large as
+2^900.}
 
 \item{k}{the number of balls drawn from the urn, must be in [0, m+n].}
 
@@ -23,7 +24,8 @@ otherwise, P[X > x].}
 
 \item{approx}{logical; if FALSE (the default), aim for bit-exact results,
 otherwise use a faster algorithm (which is still more accurate than R
-4.6.1 phyper() and scipy 1.18 stats.hypergeom.cdf()).}
+4.6.1 phyper() and scipy 1.18 stats.hypergeom.cdf()).  Has no effect
+when m+n >= 2^52.}
 }
 \value{
 cdf(q).

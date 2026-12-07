@@ -140,37 +140,49 @@ double PbinomHugeTail(double obs_k, double n, td_real p_tdr, uint32_t complement
     swap_ddr(&p_ddr, &q_ddr);
   }
   const double modal_k = floor(ddr_mul(p_ddr, ddr_add2d(n, 1)).x[0]);
-  const double starting_k = MINV(modal_k, k);
-  dd_real ln_prob_ddr = binom_ln_prob_loader(ddr_maked(starting_k), ddr_maked(n), p_ddr, q_ddr);
   dd_real lik_ddr = ddr_maked(1.0);
   dd_real sum_ddr;
-  if (starting_k < k) {
-    // We're actually to the right of the mode.  p must be tiny; need to be
-    // careful about overflow/underflow.
-    // Sum inwards from the mode.
+  dd_real ln_prob_ddr = binom_ln_prob_loader(ddr_maked(k), ddr_maked(n), p_ddr, q_ddr);
+  if (modal_k < k) {
+    // k is to the right of the mode, so we sum the upper tail
+    //   0.5 midp pmf(k) + pmf(k+1) + pmf(k+2) + ...
+    // directly; its terms decrease geometrically.  (Computing it as
+    // 1 - cdf(k) would lose everything to cancellation.)
+    // p may be denormal here, since this function is called before the
+    // extreme-p check.
     dd_real pdq_ddr = p_ddr;
     if (p_ddr.x[0] > 1.0 / (k2p800 * k2p100)) {
-      // Don't want to worry about NaN here.
       pdq_ddr = ddr_accurate_div(p_ddr, q_ddr);
     }
-    const double k_stop = k;
-    k = starting_k;
-    sum_ddr = ddr_maked(1);
-    do {
-      const dd_real nmk_ddr = ddr_add2d(n, -k);
-      k += 1;
-      lik_ddr = ddr_mul(lik_ddr, ddr_divd(ddr_mul(pdq_ddr, nmk_ddr), k));
-      if (k == k_stop) {
-        if (midp) {
-          lik_ddr = ddr_mul_pwr2(lik_ddr, 0.5);
-        }
-        sum_ddr = ddr_add(sum_ddr, lik_ddr);
-        break;
+    // r1 = pmf(k+1) / pmf(k) = (n-k) p / ((k+1) q)
+    const dd_real ln_r1_ddr = ddr_sub(ddr_add(ddr_log(ddr_add2d(n, -k)), ddr_log_extdomain(pdq_ddr)), ddr_log(ddr_maked(k + 1)));
+    dd_real ln_usum_ddr;
+    if (ln_r1_ddr.x[0] < -80 * kLn2) {
+      // Later terms are < 2^{-80} relative, and the first may be denormal.
+      if (midp) {
+        ln_usum_ddr = ddr_add(_ddr_log05, ddr_log1p(ddr_mul_pwr2(ddr_exp(ln_r1_ddr), 2.0)));
+      } else {
+        ln_usum_ddr = ln_r1_ddr;
       }
-      sum_ddr = ddr_add(sum_ddr, lik_ddr);
-    } while (lik_ddr.x[0] >= (k2m64 / 8));
-    k = starting_k;
-    lik_ddr = ddr_maked(1);
+    } else {
+      dd_real usum_ddr = ddr_maked(0.5 * midp);
+      double kk = k;
+      do {
+        const dd_real nmk_ddr = ddr_add2d(n, -kk);
+        kk += 1;
+        lik_ddr = ddr_mul(lik_ddr, ddr_divd(ddr_mul(pdq_ddr, nmk_ddr), kk));
+        usum_ddr = ddr_add(usum_ddr, lik_ddr);
+      } while (lik_ddr.x[0] >= usum_ddr.x[0] * (k2m64 / 8));
+      ln_usum_ddr = ddr_log(usum_ddr);
+    }
+    const dd_real ln_upper_ddr = ddr_add(ln_prob_ddr, ln_usum_ddr);
+    if (calc_complement) {
+      return logp? ln_upper_ddr.x[0] : ddr_exp(ln_upper_ddr).x[0];
+    }
+    if (!logp) {
+      return -ddr_subd(ddr_exp(ln_upper_ddr), 1.0).x[0];
+    }
+    return ddr_log1p(ddr_negate(ddr_exp(ln_upper_ddr))).x[0];
   } else {
     // Some obvious early-exit opportunities.
     if (((!logp) || calc_complement) && (ln_prob_ddr.x[0] < -1085 * kLn2)) {
@@ -190,7 +202,7 @@ double PbinomHugeTail(double obs_k, double n, td_real p_tdr, uint32_t complement
   if ((k > 0) && (q_ddr.x[0] > 1.0 / (1 << 27))) {
     const dd_real qdp_ddr = ddr_accurate_div(q_ddr, p_ddr);
     do {
-      lik_ddr = ddr_mul(lik_ddr, ddr_accurate_div(ddr_muld(qdp_ddr, k), ddr_add2d(n, -k)));
+      lik_ddr = ddr_mul(lik_ddr, ddr_accurate_div(ddr_muld(qdp_ddr, k), ddr_add2d(n, 1 - k)));
       k -= 1;
       sum_ddr = ddr_add(sum_ddr, lik_ddr);
     } while (lik_ddr.x[0] >= (k2m64 / 8));

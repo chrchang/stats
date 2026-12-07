@@ -3,6 +3,7 @@
 export(binom.test)
 export(fisher.test)
 export(poisson.test)
+export(qhyper)
 import(Rcpp)
 importFrom(Rcpp,evalCpp)
 importFrom(stats,

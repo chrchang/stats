@@ -172,6 +172,18 @@ def test_qhyper():
     assert exact_tests.qhyper(1, 2, 2, 4) == 2
     assert exact_tests.qhyper(0, 1, 1, 1, logp=True) == 1
     assert exact_tests.qhyper(-0.1, 1, 1, 1, logp=True) == 1
+    # Upper tail with tiny q (isf used to compute 1 - q).  scipy-style
+    # parameters: M = total, n = white, N = draws.
+    assert exact_tests.hypergeom.isf(1e-17, 1000, 500, 300) == 211
+    assert exact_tests.hypergeom.isf(1e-20, 1000, 500, 300) == 216
+    for k in [200, 220, 240]:
+        sf = exact_tests.hypergeom.sf(k, 1000, 500, 300)
+        assert exact_tests.hypergeom.isf(sf, 1000, 500, 300) == k
+    # Boundary targets (ppf(1.0) used to return 209, and isf(1.0) hung).
+    assert exact_tests.hypergeom.ppf(1.0, 1000, 500, 300) == 300
+    assert exact_tests.hypergeom.isf(1.0, 1000, 500, 300) == 0
+    assert exact_tests.hypergeom.isf(0.0, 1000, 500, 300) == 300
+    assert exact_tests.qhyper(1.0, 7000, 30, 7010) == 7000
     # broadcast tests
     np.testing.assert_array_equal(exact_tests.qhyper([[[0, 0.2, 0.4], [0.6, 0.8, 1]]], 13, 13, 13), np.array([[[0, 5, 6], [7, 8, 13]]]))
     np.testing.assert_array_equal(exact_tests.hypergeom.ppf([0, 0.5, 1], 27, 13, [[12], [13]]), np.array([[0, 6, 12], [0, 6, 13]]))

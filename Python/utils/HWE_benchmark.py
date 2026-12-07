@@ -3,7 +3,7 @@ import argparse
 import exact_tests
 import math
 import snphwe
-import timeit
+from bench_util import sec_per_call
 """
 This collects benchmark results for exact_tests.snphwe().
 
@@ -47,8 +47,8 @@ def HWE_exact_benchmark(maf: float, z: float, pow2s: list[int], num_trials_per_p
             hets = n_rare
         homc = (n_common - hets) // 2
 
-        secs_base = timeit.timeit(lambda: exact_tests.snphwe(hets, homr, homc), number=num_trials_per_pow2) / num_trials_per_pow2
-        secs_snphwe = timeit.timeit(lambda: snphwe.snphwe(hets, homr, homc), number=num_trials_per_pow2) / num_trials_per_pow2
+        secs_base = sec_per_call(lambda: exact_tests.snphwe(hets, homr, homc), num_trials_per_pow2)
+        secs_snphwe = sec_per_call(lambda: snphwe.snphwe(hets, homr, homc), num_trials_per_pow2)
         print(f"n=(2^{pow2})-1: base={secs_base:.3g}  snphwe={secs_snphwe:.3g} sec/iter")
 
 
@@ -64,7 +64,7 @@ def parse_commandline_args():
     optionalarg.add_argument('-e', '--exps', type=str, default="10,15,20",
                              help="Test n=2**<these values> - 1.")
     optionalarg.add_argument('-n', '--number', type=int, default=10,
-                             help="Number of trials per power-of-2 tier.")
+                             help="Minimum number of timed calls per power-of-2 tier (fast calls are repeated more).")
     # scipy fisher_exact does not support logp.
     # optionalarg.add_argument('-l', '--logp', action="store_true",
     #                          help="Test logp=True.")

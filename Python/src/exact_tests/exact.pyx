@@ -1,13 +1,15 @@
 # cython: language_level=3, boundscheck=False, wraparound=False
 from libc.stdint cimport int64_t, uintptr_t, uint32_t, int32_t, uint64_t
-from libc.math cimport INFINITY, isnan, rint, log
+from libc.math cimport INFINITY, isnan, rint, log, trunc
 from libc.float cimport DBL_MAX, DBL_MIN
 from libc.stdlib cimport malloc, free
+from cpython.float cimport PyFloat_AS_DOUBLE, PyFloat_AsDouble, PyFloat_CheckExact
+from cpython.long cimport PyLong_AsDouble, PyLong_AsLongLongAndOverflow, PyLong_CheckExact
 import fractions
 import numpy as np
 cimport numpy as cnp
 
-__version__ = "0.11.2"
+__version__ = "0.12.0"
 
 cdef extern from "../include/plink2_highprec.h" namespace "plink2":
     cdef struct td_real_struct:
@@ -59,7 +61,7 @@ cdef extern from "../include/binom.h" namespace "plink2":
 
     double Pbinom(double obs_k, double n, td_real_struct p_tdr, int32_t complement, uint32_t logp) nogil
 
-    int64_t QbinomHalfUlp(dd_real_struct targetp_or_lnp_ddr, int64_t n, td_real_struct distp_tdr, uint32_t log_targetp) nogil
+    int64_t QbinomHalfUlp(dd_real_struct targetp_or_lnp_ddr, int64_t n, td_real_struct distp_tdr, uint32_t log_targetp, uint32_t upper_tail) nogil
 
     double BinomTwoSidedP(int32_t obs_succ, int32_t obs_tot, td_real_struct p_tdr, int32_t midp, uint32_t logp) nogil
 
@@ -83,7 +85,9 @@ cdef extern from "../include/hypergeom.h" namespace "plink2":
 
     double Phyper(int64_t obs_m11, int64_t obs_m12, int64_t obs_m21, int64_t obs_m22, uint32_t logp) nogil
 
-    int64_t QhyperHalfUlp(dd_real_struct p_or_lnp_ddr, int64_t ac, int64_t bd, int64_t ab, uint32_t logp) nogil
+    double PhyperHuge(double q, double m, dd_real_struct n_ddr, double k, uint32_t lower_tail, uint32_t midp, uint32_t logp) nogil
+
+    int64_t QhyperHalfUlp(dd_real_struct p_or_lnp_ddr, int64_t ac, int64_t bd, int64_t ab, uint32_t logp, uint32_t upper_tail) nogil
 
 
 cdef extern from "../include/fisher.h" namespace "plink2":
@@ -93,14 +97,14 @@ cdef extern from "../include/fisher.h" namespace "plink2":
 
     void Fisher22OddsRatioCI(int64_t obs_m11, int64_t obs_m12, int64_t obs_m21, int64_t obs_m22, double low_p, double high_p, double* low_resultp, double* high_resultp) nogil
 
-    double Fisher23LnP(int32_t obs_m11, int32_t obs_m12, int32_t obs_m13, int32_t obs_m21, int32_t obs_m22, int32_t obs_m23, uint32_t midp) nogil
+    double Fisher23P(int32_t obs_m11, int32_t obs_m12, int32_t obs_m13, int32_t obs_m21, int32_t obs_m22, int32_t obs_m23, uint32_t midp, uint32_t logp) nogil
 
     ctypedef uint32_t (*FisherCheckFn)(void* check_arg) noexcept nogil
 
-    double Fisher2xkLnPEx(const int32_t* obs, uint32_t col_ct, uint32_t midp, double ln_p_cutoff, uint64_t mem_limit_bytes, FisherCheckFn check_fn, void* check_arg) nogil
+    double Fisher2xkPEx(const int32_t* obs, uint32_t col_ct, uint32_t midp, uint32_t logp, double ln_p_cutoff, uint64_t mem_limit_bytes, FisherCheckFn check_fn, void* check_arg) nogil
 
-    double Fisher3xkLnPEx(const int32_t* obs, uint32_t col_ct, uint32_t midp, double ln_p_cutoff, uint64_t mem_limit_bytes, FisherCheckFn check_fn, void* check_arg) nogil
-    double FisherRxcLnPEx(const int32_t* obs, uint32_t row_ct, uint32_t col_ct, uint32_t midp, double ln_p_cutoff, uint64_t mem_limit_bytes, FisherCheckFn check_fn, void* check_arg, uint32_t* status_out) nogil
+    double Fisher3xkPEx(const int32_t* obs, uint32_t col_ct, uint32_t midp, uint32_t logp, double ln_p_cutoff, uint64_t mem_limit_bytes, FisherCheckFn check_fn, void* check_arg) nogil
+    double FisherRxcPEx(const int32_t* obs, uint32_t row_ct, uint32_t col_ct, uint32_t midp, uint32_t logp, double ln_p_cutoff, uint64_t mem_limit_bytes, FisherCheckFn check_fn, void* check_arg, uint32_t* status_out) nogil
     enum:
         kFisherRxcMemLimit
         kFisherRxcUnsupported
@@ -114,6 +118,18 @@ cdef extern from "fisher_check.h":
     void FisherPyCheckInit(double time_limit, FisherPyCheckState* statep) nogil
 
     uint32_t FisherPyCheck(void* arg) noexcept nogil
+
+
+# Python object -> double.  Same result (and errors) as Cython's implicit
+# conversion, but Python ints don't go through int.__float__, which allocates a
+# temporary float object; that costs ~8 ns per argument, a noticeable fraction
+# of a small-n call.
+cdef inline double as_double(object o) except? -1.0:
+    if PyFloat_CheckExact(o):
+        return PyFloat_AS_DOUBLE(o)
+    if PyLong_CheckExact(o):
+        return PyLong_AsDouble(o)
+    return PyFloat_AsDouble(o)
 
 
 cdef extern from "../include/plink2_float.h" namespace "plink2":
@@ -135,7 +151,10 @@ cdef extern from "../include/special_func.h" namespace "plink2":
 
 
 # log(n choose k).
-def lchoose(double n, double k):
+def lchoose(object n, object k):
+    return lchoose_internal(as_double(n), as_double(k))
+
+cdef lchoose_internal(double n, double k):
     if n < 0 or n != rint(n) or not n < INFINITY:
         raise RuntimeError("n must be a nonnegative integer.")
     if k < 0 or k != rint(k) or not k <= n:
@@ -182,6 +201,8 @@ cdef double oneval(bint logp) nogil:
 
 
 cdef double dbinom_internal(double k, double n, double p, bint logp) nogil:
+    if k != k:
+        return k
     if k < 0 or k != rint(k) or not k <= n:
         if logp:
             return -INFINITY
@@ -210,7 +231,9 @@ cdef dbinom_vectorize_k(object k_obj, double n, double p, bint logp):
         with nogil:
             for idx in range(kar_size):
                 kd = kar[idx]
-                if kd < 0 or kd != rint(kd) or not kd <= n:
+                if kd != kd:
+                    result = kd
+                elif kd < 0 or kd != rint(kd) or not kd <= n:
                     result = out_of_support_result
                 elif (p == 0.0 and kd == 0) or (kd == n and p == 1.0):
                     result = oneval(logp)
@@ -221,7 +244,9 @@ cdef dbinom_vectorize_k(object k_obj, double n, double p, bint logp):
     with nogil:
         for idx in range(kar_size):
             kd = kar[idx]
-            if kd < 0 or kd != rint(kd) or not kd <= n:
+            if kd != kd:
+                result = kd
+            elif kd < 0 or kd != rint(kd) or not kd <= n:
                 result = out_of_support_result
             else:
                 result = flush_if_denormal(BinomMass(kd, n, p, logp))
@@ -231,9 +256,11 @@ cdef dbinom_vectorize_k(object k_obj, double n, double p, bint logp):
 cdef dbinom_v_internal(object k_obj, double n, double p, bint logp):
     if n < 0 or n != rint(n) or not n < INFINITY:
         raise RuntimeError("n must be a nonnegative integer.")
+    if p < 0.0 or not p <= 1.0:
+        raise RuntimeError("p must be in [0, 1].")
     cdef double kd
     try:
-        kd = k_obj
+        kd = as_double(k_obj)
     except TypeError:
         return dbinom_vectorize_k(k_obj, n, p, logp)
     return dbinom_internal(kd, n, p, logp)
@@ -251,6 +278,8 @@ cdef dbinom_vectorize_all(object k_obj, object n_obj, object p_obj, bint logp):
     for kd, nd, pd in it:
         if nd < 0 or nd != rint(nd) or not nd < INFINITY:
             raise RuntimeError("n must be a nonnegative integer.")
+        if pd < 0.0 or not pd <= 1.0:
+            raise RuntimeError("p must be in [0, 1].")
         results[it.index] = dbinom_internal(kd, nd, pd, logp)
     return np.reshape(results, np.broadcast_shapes(ka.shape, na.shape, pa.shape))
 
@@ -268,7 +297,9 @@ cdef dbinom_vectorize_p(double k, double n, object p_obj, bint logp):
     else:
         out_of_support_result = 0.0
     cdef double pd
-    if k < 0 or k != rint(k) or not k <= n:
+    if k != k:
+        out_of_support_result = k
+    if k != k or k < 0 or k != rint(k) or not k <= n:
         for idx in range(par_size):
             pd = par[idx]
             if pd < 0.0 or not pd <= 1.0:
@@ -297,22 +328,23 @@ cdef dbinom_vv_internal(object k_obj, object n_obj, object p_obj, bint logp):
     cdef double kd
     cdef double nd
     try:
-        kd = k_obj
-        nd = n_obj
+        kd = as_double(k_obj)
+        nd = as_double(n_obj)
     except TypeError:
         return dbinom_vectorize_all(k_obj, n_obj, p_obj, logp)
     cdef double pd
     try:
-        pd = p_obj
+        pd = as_double(p_obj)
     except TypeError:
         return dbinom_vectorize_p(kd, nd, p_obj, logp)
-    return dbinom_internal(kd, nd, pd, logp)
+    return dbinom_v_internal(k_obj, nd, pd, logp)
 
 # Returns likelihood of exactly k successes.  Relative error should be <1 ULP.
+# nan k returns nan (like pbinom() and R's dbinom()).
 # To avoid confusion with R's 'recycling' behavior, this R-style entry point
 # can only broadcast k, not n or p.
-def dbinom(object k, double n, double p=0.5, bint logp=0):
-    return dbinom_v_internal(k, n, p, logp)
+def dbinom(object k, object n, object p=0.5, bint logp=0):
+    return dbinom_v_internal(k, as_double(n), as_double(p), logp)
 
 
 cdef double pbinom_internal(double k, double n, td_real_struct p_tdr, bint complement, bint logp, bint approx) nogil:
@@ -344,7 +376,7 @@ cdef pbinom_v_internal(object k_obj, double n, double p, bint complement, bint l
         raise RuntimeError("p must be in [0, 1].")
     cdef double kd
     try:
-        kd = k_obj
+        kd = as_double(k_obj)
     except TypeError:
         return pbinom_vectorize_k(k_obj, n, p, complement, logp, approx)
     return pbinom_internal(kd, n, tdr_make1(p), complement, logp, approx)
@@ -370,8 +402,8 @@ cdef pbinom_vv_internal(object k_obj, object n_obj, object p_obj, bint complemen
     cdef double nd
     cdef double pd
     try:
-        nd = n_obj
-        pd = p_obj
+        nd = as_double(n_obj)
+        pd = as_double(p_obj)
     except TypeError:
         return pbinom_vectorize_all(k_obj, n_obj, p_obj, complement, logp, approx)
     return pbinom_v_internal(k_obj, nd, pd, complement, logp, approx)
@@ -382,27 +414,21 @@ cdef pbinom_vv_internal(object k_obj, object n_obj, object p_obj, bint complemen
 # alternative="less", which uses a faster algorithm that doesn't try to get the
 # last few mantissa bits right.
 # Otherwise, relative error should be <1 ULP, and <0.6 ULP unless n is huge.
-def pbinom(object k, double n, double p=0.5, bint complement=0, bint logp=0, bint approx=0):
-    return pbinom_v_internal(k, n, p, complement, logp, approx)
+def pbinom(object k, object n, object p=0.5, bint complement=0, bint logp=0, bint approx=0):
+    return pbinom_v_internal(k, as_double(n), as_double(p), complement, logp, approx)
 
 
 cdef int64_t qbinom_internal(double q, int64_t n, double succP, bint invert, bint logTarget) except? -1:
-    cdef dd_real_struct q_or_lnq_ddr
-    if invert:
-        if logTarget:
-            q_or_lnq_ddr = ddr_addd(ddr_negate(ddr_exp(ddr_maked(q))), 1.0)
-            logTarget = False
-        else:
-            q_or_lnq_ddr = ddr_add2d(1.0, -q)
-    else:
-        q_or_lnq_ddr = ddr_maked(q)
+    # invert: return the smallest k with P(X > k) <= q.  Qbinom() handles the
+    # upper tail directly, so tiny q isn't lost to a 1 - q computation.
+    cdef dd_real_struct q_or_lnq_ddr = ddr_maked(q)
     if logTarget:
         if not ddr_leqd(q_or_lnq_ddr, 0.0):
             raise RuntimeError("targetP must be <= 0 when logTarget is True.")
     else:
         if ddr_ltd(q_or_lnq_ddr, 0.0) or not ddr_leqd(q_or_lnq_ddr, 1.0):
             raise RuntimeError("targetP must be in [0, 1] when logTarget is False.")
-    return QbinomHalfUlp(q_or_lnq_ddr, n, tdr_make1(succP), logTarget)
+    return QbinomHalfUlp(q_or_lnq_ddr, n, tdr_make1(succP), logTarget, invert)
 
 cdef qbinom_vectorize_targetp(object targetP_obj, int64_t n, double succP, bint invert, bint logTarget):
     qa = np.asarray(targetP_obj, dtype=np.float64)
@@ -423,7 +449,7 @@ cdef qbinom_v_internal(object targetP_obj, int64_t n, double succP, bint invert,
         raise RuntimeError("succP must be in [0, 1].")
     cdef double qd
     try:
-        qd = targetP_obj
+        qd = as_double(targetP_obj)
     except TypeError:
         return qbinom_vectorize_targetp(targetP_obj, n, succP, invert, logTarget)
     return qbinom_internal(qd, n, succP, invert, logTarget)
@@ -450,7 +476,7 @@ cdef qbinom_vv_internal(object targetP_obj, object n_obj, object succP_obj, bint
     cdef double pd
     try:
         ni = n_obj
-        pd = succP_obj
+        pd = as_double(succP_obj)
     except TypeError:
         return qbinom_vectorize_all(targetP_obj, n_obj, succP_obj, invert, logTarget)
     return qbinom_v_internal(targetP_obj, ni, pd, invert, logTarget)
@@ -663,6 +689,8 @@ cdef int check_pois_mu(double mu) except -1:
 
 cdef double dpois_internal(double k, double mu, bint logp) except? 2.0:
     check_pois_mu(mu)
+    if k != k:
+        return k
     if k < 0 or k != rint(k) or k == INFINITY:
         return zeroval(logp)
     if mu == 0.0:
@@ -706,18 +734,19 @@ cdef pois_vv_internal(object k_obj, object mu_obj, int mode, bint complement, bi
     cdef double kd
     cdef double mud
     try:
-        kd = k_obj
-        mud = mu_obj
+        kd = as_double(k_obj)
+        mud = as_double(mu_obj)
     except TypeError:
         return pois_vectorize_all(k_obj, mu_obj, mode, complement, logp, approx)
     if mode == 0:
         return dpois_internal(kd, mud, logp)
     return ppois_internal(kd, mud, complement, logp, approx)
 
-# Returns likelihood of exactly k events.  To avoid confusion with R's
-# 'recycling' behavior, this R-style entry point can only broadcast k, not mu.
-def dpois(object k, double mu, bint logp=0):
-    return pois_vv_internal(k, mu, 0, 0, logp)
+# Returns likelihood of exactly k events (nan if k is nan).  To avoid
+# confusion with R's 'recycling' behavior, this R-style entry point can only
+# broadcast k, not mu.
+def dpois(object k, object mu, bint logp=0):
+    return pois_vv_internal(k, as_double(mu), 0, 0, logp)
 
 # Returns cumulative mass function P[X <= k] (or P[X > k] if complement=True).
 # Non-integer k is rounded down.  Only k can be broadcast.
@@ -726,8 +755,8 @@ def dpois(object k, double mu, bint logp=0):
 # one-sided p-values, which doesn't try to get the last few mantissa bits
 # right.  Otherwise, relative error should be <1 ULP (and is usually <0.5
 # ULP).
-def ppois(object k, double mu, bint complement=0, bint logp=0, bint approx=0):
-    return pois_vv_internal(k, mu, 1, complement, logp, approx)
+def ppois(object k, object mu, bint complement=0, bint logp=0, bint approx=0):
+    return pois_vv_internal(k, as_double(mu), 1, complement, logp, approx)
 
 # scipy-style interfaces.
 class _PoissonDist:
@@ -937,7 +966,7 @@ cdef hypergeom_pmf_v_internal(object k_obj, dd_real_struct M_ddr, double n, doub
         raise RuntimeError("Parameters, row/column sums, and population size must be in [0, inf).")
     cdef double kd
     try:
-        kd = k_obj
+        kd = as_double(k_obj)
     except TypeError:
         return hypergeom_pmf_vectorize_k(k_obj, M_ddr, n, N, logp)
     return hypergeom_pmf_internal(kd, M_ddr, n, N, logp)
@@ -964,14 +993,17 @@ cdef hypergeom_pmf_vv_internal(object k_obj, object M_obj, object n_obj, object 
     cdef double nd
     cdef double Nd
     try:
-        Md = M_obj
-        nd = n_obj
-        Nd = N_obj
+        Md = as_double(M_obj)
+        nd = as_double(n_obj)
+        Nd = as_double(N_obj)
     except TypeError:
         return hypergeom_pmf_vectorize_all(k_obj, M_obj, n_obj, N_obj, logp)
     return hypergeom_pmf_v_internal(k_obj, ddr_maked(Md), nd, Nd, logp)
 
-def dhyper(object x, double m, double n, double k, bint logp=0):
+def dhyper(object x, object m, object n, object k, bint logp=0):
+    return dhyper_internal(x, as_double(m), as_double(n), as_double(k), logp)
+
+cdef dhyper_internal(object x, double m, double n, double k, bint logp):
     return hypergeom_pmf_v_internal(x, ddr_add2d(m, n), k, m, logp)
 
 
@@ -1003,78 +1035,149 @@ cdef double hypergeom_cdf_internal(int64_t k, int64_t M, int64_t n, int64_t N, b
         result = Phyper(k, b, c, d, logp)
     return flush_if_denormal(result)
 
-cdef hypergeom_cdf_vectorize_k(object k_obj, int64_t M, int64_t n, int64_t N, bint lowertail, bint logp, bint approx):
-    ka = np.asarray(k_obj, dtype=np.int64)
-    cdef int64_t [::1] kar = ka.ravel()
+# Population sizes in [2^52, 2^900]: k white balls among N drawn from an urn
+# with n white and black_ddr (exact) black balls.  There's no separate
+# approximate algorithm at these sizes.
+cdef double hypergeom_cdf_huge_internal(double k, double n, dd_real_struct black_ddr, double N, bint lowertail, bint logp) except? 2.0:
+    if isnan(k):
+        raise RuntimeError("Observation is outside of distribution support.")
+    # Exact support check, with Python ints (all parameters are integers).
+    cdef object ki = int(trunc(k))
+    if ki < 0 or ki > int(n) or ki > int(N) or ki < int(N) - int(black_ddr.x[0]) - int(black_ddr.x[1]):
+        raise RuntimeError("Observation is outside of distribution support.")
+    return flush_if_denormal(PhyperHuge(trunc(k), n, black_ddr, N, lowertail, 0, logp))
+
+# M, n, and N must already be truncated to integers.  (Non-integer values were
+# historically truncated by int64 conversion.)
+cdef int hypergeom_check_params(double M, double n, double N) except -1:
+    if not (M >= 0 and n >= 0 and N >= 0 and M <= k2p900 and n <= M and N <= M):
+        raise RuntimeError("Parameters, row/column sums, and population size must be in [0, 2^900].")
+    return 0
+
+# M, n, N must have been checked by hypergeom_check_params().
+cdef double hypergeom_cdf_scalar(double k, double M, double n, double N, bint lowertail, bint logp, bint approx) except? 2.0:
+    if M < (1LL << 52):
+        k = trunc(k)
+        if not (k >= 0 and k < (1LL << 52)):
+            raise RuntimeError("Parameters, row/column sums, and population size must be in [0, 2^52).")
+        return hypergeom_cdf_internal(<int64_t>k, <int64_t>M, <int64_t>n, <int64_t>N, lowertail, logp, approx)
+    return hypergeom_cdf_huge_internal(k, n, ddr_add2d(M, -n), N, lowertail, logp)
+
+cdef hypergeom_cdf_vectorize_k(object k_obj, double M, double n, double N, bint lowertail, bint logp, bint approx):
+    ka = np.asarray(k_obj, dtype=np.float64)
+    cdef double [::1] kar = np.ascontiguousarray(ka).ravel()
     cdef uintptr_t kar_size = kar.size
     cdef cnp.ndarray[double,mode="c",ndim=1] results = np.empty(kar_size, dtype=np.float64)
     cdef uintptr_t idx
-    cdef int64_t ki
     for idx in range(kar_size):
-        ki = kar[idx]
-        results[idx] = hypergeom_cdf_internal(ki, M, n, N, lowertail, logp, approx)
+        results[idx] = hypergeom_cdf_scalar(kar[idx], M, n, N, lowertail, logp, approx)
     return np.reshape(results, ka.shape)
 
-cdef hypergeom_cdf_v_internal(object k_obj, int64_t M, int64_t n, int64_t N, bint lowertail, bint logp, bint approx):
-    if M < 0 or n < 0 or N < 0 or M >= (1LL << 52) or n > M or N > M:
-        raise RuntimeError("Parameters, row/column sums, and population size must be in [0, 2^52).")
-    cdef int64_t ki
+cdef hypergeom_cdf_v_internal(object k_obj, double M, double n, double N, bint lowertail, bint logp, bint approx):
+    M = trunc(M)
+    n = trunc(n)
+    N = trunc(N)
+    hypergeom_check_params(M, n, N)
+    cdef double kd
     try:
-        ki = k_obj
+        kd = as_double(k_obj)
     except TypeError:
         return hypergeom_cdf_vectorize_k(k_obj, M, n, N, lowertail, logp, approx)
-    return hypergeom_cdf_internal(ki, M, n, N, lowertail, logp, approx)
+    return hypergeom_cdf_scalar(kd, M, n, N, lowertail, logp, approx)
 
 cdef hypergeom_cdf_vectorize_all(object k_obj, object M_obj, object n_obj, object N_obj, bint lowertail, bint logp, bint approx):
-    ka = np.asarray(k_obj, dtype=np.int64)
-    Ma = np.asarray(M_obj, dtype=np.int64)
-    na = np.asarray(n_obj, dtype=np.int64)
-    Na = np.asarray(N_obj, dtype=np.int64)
+    ka = np.asarray(k_obj, dtype=np.float64)
+    Ma = np.asarray(M_obj, dtype=np.float64)
+    na = np.asarray(n_obj, dtype=np.float64)
+    Na = np.asarray(N_obj, dtype=np.float64)
     it = np.nditer([ka, Ma, na, Na], flags=['c_index'])
     cdef cnp.ndarray[double,mode="c",ndim=1] results = np.empty(it.itersize, dtype=np.float64)
-    cdef int64_t ki
-    cdef int64_t Mi
-    cdef int64_t ni
-    cdef int64_t Ni
-    for ki, Mi, ni, Ni in it:
-        if Mi < 0 or ni < 0 or Ni < 0 or Mi >= (1LL << 52) or ni > Mi or Ni > Mi:
-            raise RuntimeError("Parameters, row/column sums, and population size must be in [0, 2^52).")
-        results[it.index] = hypergeom_cdf_internal(ki, Mi, ni, Ni, lowertail, logp, approx)
+    cdef double kd
+    cdef double Md
+    cdef double nd
+    cdef double Nd
+    for kd, Md, nd, Nd in it:
+        Md = trunc(Md)
+        nd = trunc(nd)
+        Nd = trunc(Nd)
+        hypergeom_check_params(Md, nd, Nd)
+        results[it.index] = hypergeom_cdf_scalar(kd, Md, nd, Nd, lowertail, logp, approx)
     return np.reshape(results, np.broadcast_shapes(ka.shape, Ma.shape, na.shape, Na.shape))
 
 cdef hypergeom_cdf_vv_internal(object k_obj, object M_obj, object n_obj, object N_obj, bint lowertail, bint logp, bint approx):
-    cdef int64_t Mi
-    cdef int64_t ni
-    cdef int64_t Ni
+    # Fast path for the common case (all Python ints, M < 2^52).
+    cdef int ko, Mo, no, No
+    cdef int64_t ki, Mi, ni, Ni
+    if PyLong_CheckExact(k_obj) and PyLong_CheckExact(M_obj) and PyLong_CheckExact(n_obj) and PyLong_CheckExact(N_obj):
+        ki = PyLong_AsLongLongAndOverflow(k_obj, &ko)
+        Mi = PyLong_AsLongLongAndOverflow(M_obj, &Mo)
+        ni = PyLong_AsLongLongAndOverflow(n_obj, &no)
+        Ni = PyLong_AsLongLongAndOverflow(N_obj, &No)
+        if (ko | Mo | no | No) == 0 and 0 <= Mi < (1LL << 52) and 0 <= ni <= Mi and 0 <= Ni <= Mi:
+            return hypergeom_cdf_internal(ki, Mi, ni, Ni, lowertail, logp, approx)
+    cdef double Md
+    cdef double nd
+    cdef double Nd
     try:
-        Mi = M_obj
-        ni = n_obj
-        Ni = N_obj
+        Md = as_double(M_obj)
+        nd = as_double(n_obj)
+        Nd = as_double(N_obj)
     except TypeError:
         return hypergeom_cdf_vectorize_all(k_obj, M_obj, n_obj, N_obj, lowertail, logp, approx)
-    return hypergeom_cdf_v_internal(k_obj, Mi, ni, Ni, lowertail, logp, approx)
+    return hypergeom_cdf_v_internal(k_obj, Md, nd, Nd, lowertail, logp, approx)
 
-def phyper(object x, int64_t m, int64_t n, int64_t k, bint lowertail=1, bint logp=0, bint approx=0):
-    return hypergeom_cdf_v_internal(x, m+n, k, m, lowertail, logp, approx)
+# R-style interface: x white balls among k drawn from an urn with m white and
+# n black balls.  m + n can be as large as 2^900 (for m + n >= 2^52, approx
+# has no effect).
+def phyper(object x, object m, object n, object k, bint lowertail=1, bint logp=0, bint approx=0):
+    # Fast path for the common case (all Python ints, m + n < 2^52).
+    cdef int xo, mo, no, ko
+    cdef int64_t xi, mi, ni, ki
+    if PyLong_CheckExact(x) and PyLong_CheckExact(m) and PyLong_CheckExact(n) and PyLong_CheckExact(k):
+        xi = PyLong_AsLongLongAndOverflow(x, &xo)
+        mi = PyLong_AsLongLongAndOverflow(m, &mo)
+        ni = PyLong_AsLongLongAndOverflow(n, &no)
+        ki = PyLong_AsLongLongAndOverflow(k, &ko)
+        if (xo | mo | no | ko) == 0 and 0 <= mi < (1LL << 52) and 0 <= ni < (1LL << 52) and ki >= 0 and mi + ni < (1LL << 52) and ki <= mi + ni:
+            return hypergeom_cdf_internal(xi, mi + ni, ki, mi, lowertail, logp, approx)
+    return phyper_internal(x, as_double(m), as_double(n), as_double(k), lowertail, logp, approx)
+
+cdef phyper_internal(object x, double m, double n, double k, bint lowertail, bint logp, bint approx):
+    m = trunc(m)
+    n = trunc(n)
+    k = trunc(k)
+    if not (m >= 0 and n >= 0 and k >= 0):
+        raise RuntimeError("m, n, and k must be nonnegative.")
+    cdef dd_real_struct total_ddr = ddr_add2d(m, n)
+    if total_ddr.x[0] < (1LL << 52):
+        return hypergeom_cdf_v_internal(x, total_ddr.x[0], k, m, lowertail, logp, approx)
+    if not (total_ddr.x[0] <= k2p900) or k > total_ddr.x[0] or (k == total_ddr.x[0] and total_ddr.x[1] < 0):
+        raise RuntimeError("m+n must be at most 2^900, and k must be in [0, m+n].")
+    cdef dd_real_struct black_ddr = ddr_maked(n)
+    cdef double kd
+    try:
+        kd = as_double(x)
+    except TypeError:
+        xa = np.asarray(x, dtype=np.float64)
+        xr = np.ascontiguousarray(xa).ravel()
+        results = np.empty(xr.size, dtype=np.float64)
+        for idx in range(xr.size):
+            results[idx] = hypergeom_cdf_huge_internal(xr[idx], m, black_ddr, k, lowertail, logp)
+        return np.reshape(results, xa.shape)
+    return hypergeom_cdf_huge_internal(kd, m, black_ddr, k, lowertail, logp)
 
 
 cdef int64_t hypergeom_ppf_internal(double p, int64_t M, int64_t n, int64_t N, bint invert, bint logp) except? -1:
-    cdef dd_real_struct p_ddr
-    if invert:
-        if logp:
-            p_ddr = ddr_addd(ddr_negate(ddr_exp(ddr_maked(p))), 1.0)
-            logp = False
-        else:
-            p_ddr = ddr_add2d(1.0, -p)
-    else:
-        p_ddr = ddr_maked(p)
+    # invert: return the smallest k with P(X > k) <= p.  Qhyper() handles the
+    # upper tail directly, so tiny p isn't lost to a 1 - p computation.
+    cdef dd_real_struct p_ddr = ddr_maked(p)
     if logp:
         if not ddr_leqd(p_ddr, 0.0):
             raise RuntimeError("p must be <= 0 when logp is True.")
     else:
         if ddr_ltd(p_ddr, 0.0) or not ddr_leqd(p_ddr, 1.0):
             raise RuntimeError("p must be in [0, 1] when logp is False.")
-    return QhyperHalfUlp(p_ddr, N, M-N, n, logp)
+    return QhyperHalfUlp(p_ddr, N, M-N, n, logp, invert)
 
 cdef hypergeom_ppf_vectorize_p(object p_obj, int64_t M, int64_t n, int64_t N, bint invert, bint logp):
     pa = np.asarray(p_obj, dtype=np.float64)
@@ -1093,7 +1196,7 @@ cdef hypergeom_ppf_v_internal(object p_obj, int64_t M, int64_t n, int64_t N, bin
         raise RuntimeError("Parameters, row/column sums, and population size must be in [0, 2^52).")
     cdef double pd
     try:
-        pd = p_obj
+        pd = as_double(p_obj)
     except TypeError:
         return hypergeom_ppf_vectorize_p(p_obj, M, n, N, invert, logp)
     return hypergeom_ppf_internal(pd, M, n, N, invert, logp)
@@ -1206,7 +1309,7 @@ cdef int _raise_pending_exception() except -1:
 
 
 cdef int _fisher_check_failure(const FisherPyCheckState* statep, double time_limit) except -1:
-    # Called when Fisher{2,3}xkLnPEx() returns NaN.
+    # Called when Fisher{2,3}xkPEx() returns NaN.
     if statep.signalled:
         return _raise_pending_exception()
     if statep.timed_out:
@@ -1243,12 +1346,12 @@ def fisher_exact(list table, str alternative="two-sided", bint midp=0, bint logp
     # or other processes killed.
     cdef double time_limit_d = INFINITY
     if time_limit is not None:
-        time_limit_d = time_limit
+        time_limit_d = as_double(time_limit)
         if isnan(time_limit_d) or time_limit_d <= 0:
             raise ValueError("time_limit must be a positive number, math.inf, or None")
     cdef double mem_limit_d = INFINITY
     if mem_limit is not None:
-        mem_limit_d = mem_limit
+        mem_limit_d = as_double(mem_limit)
         if isnan(mem_limit_d) or mem_limit_d <= 0:
             raise ValueError("mem_limit must be a positive number (MiB), math.inf, or None")
     # 0 = no limit
@@ -1278,7 +1381,7 @@ def fisher_exact(list table, str alternative="two-sided", bint midp=0, bint logp
     if m11 >= (1LL << 52) or m12 >= (1LL << 52) or m21 >= (1LL << 52) or m22 >= (1LL << 52):
         raise RuntimeError("table entries must be <2^52")
     cdef bint m11_is_greater_alt = 0
-    cdef double ln_result
+    cdef double result
     if alternative != "two-sided":
         if nrow > 2 or ncol > 2:
             raise RuntimeError("alternative must be 'two-sided' for tables larger than 2x2.")
@@ -1291,8 +1394,8 @@ def fisher_exact(list table, str alternative="two-sided", bint midp=0, bint logp
     if nrow == 2 and ncol == 2:
         if total >= (1LL << 52):
             raise RuntimeError("2x2 table entries must sum to <2^52")
-        ln_result = Fisher22TwoSidedP(m11, m12, m21, m22, midp, logp)
-        return flush_if_denormal(ln_result)
+        result = Fisher22TwoSidedP(m11, m12, m21, m22, midp, logp)
+        return flush_if_denormal(result)
     cdef int32_t m13
     cdef int32_t m23
     cdef uint32_t k
@@ -1301,11 +1404,11 @@ def fisher_exact(list table, str alternative="two-sided", bint midp=0, bint logp
     cdef int64_t b
     cdef int32_t* obs_buf
     cdef uint32_t rxc_status = 0
-    # When logp isn't requested, the return value is exp_flush(ln_result),
-    # which is zero whenever exp(ln_result) < DBL_MIN.  So we can let the
-    # 2xk/3xk functions return early (with an upper bound on ln_result) when
-    # they can cheaply determine that the log-p-value is below a cutoff
-    # slightly smaller than ln(DBL_MIN); the result is unchanged.
+    # When logp isn't requested, the return value is flushed to zero whenever
+    # it's < DBL_MIN.  So we can let the 2xk/3xk functions return early (with
+    # an upper bound) when they can cheaply determine that the log-p-value is
+    # below a cutoff slightly smaller than ln(DBL_MIN); the result is
+    # unchanged.  (ln_p_cutoff is always a natural log.)
     cdef double ln_p_cutoff = -DBL_MAX if logp else (log(DBL_MIN) - 1e-9)
     if (nrow == 2 and ncol == 3) or (nrow == 3 and ncol == 2):
         if nrow == 2:
@@ -1319,7 +1422,7 @@ def fisher_exact(list table, str alternative="two-sided", bint midp=0, bint logp
         if m13 < 0 or m23 < 0 or total > 0x7fffffff:
             raise RuntimeError(f"{nrow}x{ncol} table entries must be nonnegative and sum to <2^31")
         with nogil:
-            ln_result = Fisher23LnP(m11, m12, m13, m21, m22, m23, midp)
+            result = Fisher23P(m11, m12, m13, m21, m22, m23, midp, logp)
     elif nrow == 2 or ncol == 2:
         k = ncol if nrow == 2 else nrow
         obs_buf = <int32_t*>malloc(2 * k * sizeof(int32_t))
@@ -1343,10 +1446,10 @@ def fisher_exact(list table, str alternative="two-sided", bint midp=0, bint logp
                 raise RuntimeError(f"{nrow}x{ncol} table entries must be nonnegative and sum to <2^31")
             FisherPyCheckInit(time_limit_d, &check_state)
             with nogil:
-                ln_result = Fisher2xkLnPEx(obs_buf, k, midp, ln_p_cutoff, mem_limit_bytes, FisherPyCheck, &check_state)
+                result = Fisher2xkPEx(obs_buf, k, midp, logp, ln_p_cutoff, mem_limit_bytes, FisherPyCheck, &check_state)
         finally:
             free(obs_buf)
-        if ln_result != ln_result:
+        if result != result:
             _fisher_check_failure(&check_state, time_limit_d)
     elif nrow == 3 or ncol == 3:
         k = ncol if nrow == 3 else nrow
@@ -1366,10 +1469,10 @@ def fisher_exact(list table, str alternative="two-sided", bint midp=0, bint logp
                 raise RuntimeError(f"{nrow}x{ncol} table entries must be nonnegative and sum to <2^31")
             FisherPyCheckInit(time_limit_d, &check_state)
             with nogil:
-                ln_result = Fisher3xkLnPEx(obs_buf, k, midp, ln_p_cutoff, mem_limit_bytes, FisherPyCheck, &check_state)
+                result = Fisher3xkPEx(obs_buf, k, midp, logp, ln_p_cutoff, mem_limit_bytes, FisherPyCheck, &check_state)
         finally:
             free(obs_buf)
-        if ln_result != ln_result:
+        if result != result:
             _fisher_check_failure(&check_state, time_limit_d)
     else:
         # 4+ rows and columns: network algorithm (at most 8 nonempty rows or
@@ -1390,18 +1493,18 @@ def fisher_exact(list table, str alternative="two-sided", bint midp=0, bint logp
                 raise RuntimeError(f"{nrow}x{ncol} table entries must be nonnegative and sum to <2^31")
             FisherPyCheckInit(time_limit_d, &check_state)
             with nogil:
-                ln_result = FisherRxcLnPEx(obs_buf, nrow, ncol, midp, ln_p_cutoff, mem_limit_bytes, FisherPyCheck, &check_state, &rxc_status)
+                result = FisherRxcPEx(obs_buf, nrow, ncol, midp, logp, ln_p_cutoff, mem_limit_bytes, FisherPyCheck, &check_state, &rxc_status)
         finally:
             free(obs_buf)
-        if ln_result != ln_result:
+        if result != result:
             if rxc_status == kFisherRxcMemLimit:
                 raise MemoryError(f"network algorithm workspace would exceed mem_limit ({mem_limit_d:g} MiB); consider a larger mem_limit")
             if rxc_status == kFisherRxcUnsupported:
                 raise RuntimeError("tables with more than 8 nonempty rows and more than 8 nonempty columns are not currently supported")
             _fisher_check_failure(&check_state, time_limit_d)
     if logp:
-        return ln_result
-    return exp_flush(ln_result)
+        return result
+    return flush_if_denormal(result)
 
 
 # Point estimate provided by R fisher.test.
@@ -1425,6 +1528,8 @@ def cond_odds_ratio_ci(int64_t m11, int64_t m12, int64_t m21, int64_t m22, doubl
     cdef int64_t total = m11 + m12 + m21 + m22
     if total >= (1LL << 52):
         raise RuntimeError("table entries must sum to <2^52")
+    if isnan(low) or isnan(high):
+        raise RuntimeError("low and high must be 0, 1, or in [2^{-24}, 1 - 2^{-24}].")
     if low > high:
         raise RuntimeError("low can't be greater than high")
     if ((low < 0.5**24) and (low != 0.0)) or ((low > 1 - 0.5**24) and (low != 1.0)) or ((high < 0.5**24) and (high != 0.0)) or ((high > 1 - 0.5**24) and (high != 1.0)):

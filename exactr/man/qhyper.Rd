@@ -13,7 +13,8 @@ qhyper(p, m, n, k, lower.tail = TRUE, log.p = FALSE)
 
 \item{n}{the number of black balls in the urn.}
 
-\item{k}{the number of balls drawn from the urn, must be in [0, m+n].}
+\item{k}{the number of balls drawn from the urn, must be in [0, m+n].
+m+n must be less than 2^52.}
 
 \item{lower.tail}{logical; if TRUE, probabilities are P[X <= x],
 otherwise, P[X > x].}
@@ -28,7 +29,17 @@ Probability point function for hypergeometric distribution with parameters
 \code{m}, \code{n}, and \code{k}.
 }
 \details{
-Starts with CLT-based initial guess, follows with Newton iteration
-to find a close-enough pmf value before evaluating cdf.
+Returns the smallest x with P[X <= x] >= p (or, if
+\code{lower.tail = FALSE}, P[X > x] <= p), comparing against p with
+enough precision that the result is exact up to a half-ulp adjustment of
+p (so that \code{qhyper(phyper(x, ...), ...)} returns x).  Large cases use a
+uniform asymptotic expansion, so the cost is a few microseconds to tens of
+microseconds regardless of m+n; stats::qhyper() takes O(k) time, and in R
+4.7.0-devel can be off by more than 1 when m+n is large (e.g. by 24 at
+m+n ~ 2^35), and loses all upper-tail precision for p < 2^-53.
 }
-\keyword{internal}
+\examples{
+qhyper(0.5, 2^29, 2^29, 3e8)
+qhyper(1e-20, 500, 500, 300, lower.tail = FALSE)
+
+}
